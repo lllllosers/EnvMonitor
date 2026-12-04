@@ -1,6 +1,6 @@
 ﻿param(
     [Parameter(Mandatory)]
-    [ValidateSet('Setup', 'Dev', 'Check', 'Build', 'Serve', 'ConfigureDb', 'Migrate', 'InitAdmin', 'Console')]
+    [ValidateSet('Setup', 'Dev', 'Check', 'Build', 'Serve', 'ConfigureDb', 'Migrate', 'InitAdmin', 'ResetPassword', 'Console')]
     [string]$Action,
 
     [ValidateRange(1024, 65535)]
@@ -122,5 +122,6 @@ switch ($Action) {
     'ConfigureDb' { Invoke-App @('configure') }
     'Migrate' { Invoke-App @('migrate') }
     'InitAdmin' { Invoke-App @('init-admin') }
+    'ResetPassword' { Invoke-App @('reset-password') }
     'Console' { Invoke-App @('console', '--port', "$Port") }
 }

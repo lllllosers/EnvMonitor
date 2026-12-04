@@ -1,4 +1,7 @@
+import socket
+
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
 
 from envmonitor import main
 from envmonitor.db import DatabaseSetupError, database_engine
@@ -30,6 +33,25 @@ def test_unbuilt_web_and_unconfigured_database(tmp_path, monkeypatch):
     error = client.get("/api/v1/health/database")
     assert error.status_code == 503
     assert "ConfigureDb" in error.json()["detail"]
+    assert error.json()["code"] == "unconfigured"
+
+
+def test_database_connection_failure(tmp_path):
+    template = database_engine("test", "unused")
+    try:
+        with socket.socket() as port:
+            # An owned socket with no listener makes this failure independent of PostgreSQL state.
+            port.bind(("127.0.0.1", 0))
+            engine = create_engine(template.url.set(port=port.getsockname()[1]), connect_args={"connect_timeout": 2})
+            try:
+                client = TestClient(main.create_app(tmp_path, profile="test", engine=engine), base_url=BASE_URL)
+                error = client.get("/api/v1/health/database")
+                assert error.status_code == 503
+                assert error.json()["code"] == "connection_failed"
+            finally:
+                engine.dispose()
+    finally:
+        template.dispose()
 
 
 def test_api_denies_untrusted_host_origin_and_anonymous_access(tmp_path):

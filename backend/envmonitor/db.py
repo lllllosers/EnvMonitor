@@ -11,7 +11,9 @@ Profile = Literal["dev", "test"]
 
 
 class DatabaseSetupError(Exception):
-    pass
+    def __init__(self, message: str, code: str = "unconfigured") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def password_path(profile: Profile) -> Path:
@@ -23,7 +25,7 @@ def database_engine(profile: Profile, password: str | None = None) -> Engine:
     if password is None:
         try:
             password = password_path(profile).read_text(encoding="utf-8").rstrip("\r\n")
-        except OSError:
+        except (OSError, UnicodeError):
             raise DatabaseSetupError("尚未配置数据库密码，请运行 ConfigureDb。") from None
     if not password:
         raise DatabaseSetupError("数据库密码为空，请重新运行 ConfigureDb。")
@@ -39,19 +41,41 @@ def verify_target(connection, profile: Profile) -> None:
     )).one()
     expected = f"envmonitor_{profile}"
     if database != expected or role != expected or not 170000 <= int(version) < 180000:
-        raise DatabaseSetupError("数据库、账户或 PostgreSQL 版本不符合 EnvMonitor 配置。")
+        raise DatabaseSetupError("数据库、账户或 PostgreSQL 版本不符合 EnvMonitor 配置。", "wrong_target")
+
+
+def verify_migration(connection) -> None:
+    from .migrate import migration_heads
+
+    missing = "数据库尚未初始化，请运行 Migrate。"
+    try:
+        versions = set(connection.scalars(text("SELECT version_num FROM alembic_version")))
+    except SQLAlchemyError as exc:
+        if getattr(getattr(exc, "orig", None), "sqlstate", None) == "42P01":
+            raise DatabaseSetupError(missing, "uninitialized") from None
+        raise
+    if not versions:
+        raise DatabaseSetupError(missing, "uninitialized")
+    if versions != migration_heads():
+        raise DatabaseSetupError("数据库迁移版本不匹配，请核对应用版本和迁移记录。", "version_mismatch")
+    tables_exist = connection.scalar(text("""
+        SELECT to_regclass('app_users') IS NOT NULL
+           AND to_regclass('login_sessions') IS NOT NULL
+           AND to_regclass('projects') IS NOT NULL
+           AND to_regclass('project_changes') IS NOT NULL
+    """))
+    if not tables_exist:
+        raise DatabaseSetupError("数据库结构不完整，请检查迁移记录。", "uninitialized")
 
 
 def check_database(engine: Engine, profile: Profile, *, require_migration: bool = False) -> None:
     try:
         with engine.connect() as connection:
             verify_target(connection, profile)
-            if require_migration and not connection.execute(
-                text("SELECT to_regclass('app_users') IS NOT NULL")
-            ).scalar_one():
-                raise DatabaseSetupError("数据库尚未迁移，请运行 Migrate。")
+            if require_migration:
+                verify_migration(connection)
     except SQLAlchemyError:
-        raise DatabaseSetupError("数据库连接失败，请检查 PostgreSQL、专用账号与密码。") from None
+        raise DatabaseSetupError("数据库连接失败，请检查 PostgreSQL、专用账号与密码。", "connection_failed") from None
 
 
 def get_db(request: Request):

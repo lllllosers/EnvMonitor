@@ -1,14 +1,21 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue'
-import { Expand, Fold, SwitchButton } from '@element-plus/icons-vue'
+import { ArrowDown, Expand, Fold } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { useRouter } from 'vue-router'
 import { account, connection, logout, message, request } from '../api'
 import { navigation } from '../navigation'
+import PasswordDialog from './PasswordDialog.vue'
 
 const router = useRouter()
 const collapsed = ref(false)
 const exiting = ref(false)
+const passwordOpen = ref(false)
+
+function accountAction(command: string) {
+  if (command === 'password') passwordOpen.value = true
+  if (command === 'logout') void exit()
+}
 
 function checkService() {
   void request('/health/database').catch(() => undefined)
@@ -78,15 +85,24 @@ async function exit() {
           <span class="service" role="status">
             <i :class="{ connected: connection === '服务已连接' }"></i>{{ connection }}
           </span>
-          <span v-if="account" class="account-label" :title="account.username">{{ account.username }}</span>
-          <button class="icon-button" type="button" title="退出登录" aria-label="退出登录" :disabled="exiting" @click="exit">
-            <el-icon :size="18"><SwitchButton /></el-icon>
-          </button>
+          <el-dropdown v-if="account" trigger="click" :disabled="exiting" @command="accountAction">
+            <el-button plain aria-label="用户菜单">
+              <span class="account-label" :title="account.username">{{ account.username }}</span>
+              <el-icon class="el-icon--right"><ArrowDown /></el-icon>
+            </el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item command="password">修改密码</el-dropdown-item>
+                <el-dropdown-item command="logout" divided>退出登录</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
         </div>
       </header>
       <main class="workspace">
         <RouterView />
       </main>
     </div>
+    <PasswordDialog v-model="passwordOpen" />
   </div>
 </template>

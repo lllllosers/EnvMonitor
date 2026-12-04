@@ -62,3 +62,11 @@ export async function logout() {
   await request<void>('/auth/logout', { method: 'POST' })
   account.value = null
 }
+
+export async function changePassword(current: string, next: string, confirm: string) {
+  await request<void>('/auth/password', {
+    method: 'POST',
+    body: JSON.stringify({ current_password: current, new_password: next, confirm_password: confirm }),
+  })
+  account.value = null
+}

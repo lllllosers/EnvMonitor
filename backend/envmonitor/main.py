@@ -13,6 +13,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import auth, projects
 from .db import DatabaseSetupError, Profile, check_database, database_engine
+from .local_runtime import record_event
 
 WEB_BUILD = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 api = APIRouter(prefix="/api/v1", tags=["服务"])
@@ -74,7 +75,11 @@ def create_app(
 
     @app.middleware("http")
     async def prevent_api_caching(request: Request, call_next):
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            record_event(f"应用请求处理异常（{type(exc).__name__}）。")
+            response = JSONResponse({"detail": "服务处理异常，请查看本机运行日志。"}, status_code=500)
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
         return response
@@ -93,11 +98,13 @@ def create_app(
 
     @app.exception_handler(DatabaseSetupError)
     async def database_setup_error(_request: Request, exc: DatabaseSetupError) -> JSONResponse:
-        return JSONResponse({"detail": str(exc)}, status_code=503)
+        record_event(f"数据库检查未通过：{exc}")
+        return JSONResponse({"detail": str(exc), "code": exc.code}, status_code=503)
 
     @app.exception_handler(SQLAlchemyError)
     async def database_error(_request: Request, exc: SQLAlchemyError) -> JSONResponse:
         state = getattr(getattr(exc, "orig", None), "sqlstate", None)
+        record_event(f"应用数据库操作失败（{type(exc).__name__}）。")
         detail = "数据库尚未迁移，请运行 Migrate。" if state == "42P01" else "数据库操作失败，请检查连接后重试。"
         return JSONResponse({"detail": detail}, status_code=503)
 

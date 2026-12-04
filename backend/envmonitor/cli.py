@@ -39,29 +39,32 @@ def configure(profile):
     print(f"专用数据库连接已验证，密码已保存到本机忽略文件 {target.name}。")
 
 
-def add_admin(engine, profile):
-    from .auth import initialize_admin
+def update_admin(engine, profile, *, reset: bool):
+    from .auth import MIN_PASSWORD_LENGTH, initialize_admin, reset_admin_password, validate_new_password
     from .db import check_database
 
     check_database(engine, profile, require_migration=True)
     username = input("管理员用户名：").strip()
     if not 1 <= len(username) <= 80:
         raise ValueError("用户名长度须为 1 到 80 个字符。")
-    password = hidden_input("管理员密码（至少 12 个字符）：")
-    if not 12 <= len(password) <= 256:
-        raise ValueError("密码长度须为 12 到 256 个字符。")
-    if password != hidden_input("再次输入密码："):
+    password = hidden_input(f"新密码（至少 {MIN_PASSWORD_LENGTH} 个字符）：")
+    validate_new_password(password)
+    if password != hidden_input("再次输入新密码："):
         raise ValueError("两次输入的密码不一致。")
     with Session(engine) as db:
-        initialize_admin(db, username, password)
-    print(f"envmonitor_{profile} 的管理员已创建。")
+        operation = reset_admin_password if reset else initialize_admin
+        operation(db, username, password)
+    if reset:
+        print(f"envmonitor_{profile} 的管理员密码已重置，原有会话已失效。")
+    else:
+        print(f"envmonitor_{profile} 的管理员已创建。")
 
 
 def main() -> int:
     from .db import DatabaseSetupError, database_engine
 
     parser = argparse.ArgumentParser(description="EnvMonitor 本机运行管理")
-    parser.add_argument("action", choices=["configure", "migrate", "init-admin", "serve", "console"])
+    parser.add_argument("action", choices=["configure", "migrate", "init-admin", "reset-password", "serve", "console"])
     parser.add_argument("--profile", choices=["dev", "test"], default="dev")
     parser.add_argument("--port", type=int, default=8088)
     parser.add_argument("--require-build", action="store_true")
@@ -70,13 +73,12 @@ def main() -> int:
         if args.action == "configure":
             configure(args.profile)
         elif args.action == "serve":
-            from .runtime import address, check_build, listen_socket, make_server
+            from .runtime import address, check_build, make_server, run_server
 
             if args.require_build:
                 check_build()
-            with listen_socket(args.port) as listener:
-                print(f"EnvMonitor API 已绑定 {address(args.port)}，按 Ctrl+C 停止。", flush=True)
-                make_server(args.profile).run(sockets=[listener])
+            print(f"EnvMonitor 请求启动 {address(args.port)}，按 Ctrl+C 停止。", flush=True)
+            run_server(make_server(args.profile), args.profile, args.port)
         elif args.action == "console":
             from .console import launch
 
@@ -90,7 +92,7 @@ def main() -> int:
                     migrate(engine, args.profile)
                     print(f"envmonitor_{args.profile} 已迁移到最新版本。")
                 else:
-                    add_admin(engine, args.profile)
+                    update_admin(engine, args.profile, reset=args.action == "reset-password")
             finally:
                 engine.dispose()
     except (DatabaseSetupError, RuntimeError, ValueError, GetPassWarning) as exc:

@@ -34,9 +34,19 @@ REVOKE CONNECT ON DATABASE envmonitor_dev, envmonitor_test FROM PUBLIC;
 .\scripts\envmonitor.ps1 InitAdmin -Database Dev
 ```
 
-`ConfigureDb` 在本机终端隐藏输入专用数据库密码，验证通过后保存在仓库根目录的 `database.dev.local` 或 `database.test.local`。这些文件包含本机密码，已由 Git 忽略。管理员密码在 `InitAdmin` 时另行设置，至少 12 个字符，重复初始化会拒绝覆盖。用于浏览器验收的虚拟账号可通过 `InitAdmin -Database Test` 在测试库单独创建。
+`ConfigureDb` 在本机终端隐藏输入专用数据库密码，验证通过后保存在仓库根目录的 `database.dev.local` 或 `database.test.local`。这些文件包含本机密码，已由 Git 忽略。软件管理员密码在 `InitAdmin` 时另行设置，长度为 8 至 256 个字符，重复初始化会拒绝覆盖。用于浏览器验收的虚拟账号可通过 `InitAdmin -Database Test` 在测试库单独创建。
 
 迁移仅接受对应的 PostgreSQL 17 专用数据库和账号。首次迁移采用事务，失败后先解决冲突再重试。同一目标重复执行会检查并保留已完成的迁移。已有需保留数据的数据库在执行未来迁移前，按对应任务检查备份与恢复方案。
+
+## 修改或重置软件密码
+
+登录后打开右上角用户菜单，选择「修改密码」，输入原密码、新密码和确认密码。忘记管理员原密码时，由有专用数据库访问权限的人员在本机运行：
+
+```powershell
+.\scripts\envmonitor.ps1 ResetPassword -Database Dev
+```
+
+按提示输入目标管理员用户名及两次新密码，密码输入会隐藏。修改和重置均要求 8 至 256 个字符，成功后退出该账号的全部会话，请用新密码重新登录。操作仅更新软件账号密码，保留账号、角色、项目与历史记录。
 
 ## 启动与停止
 
@@ -46,7 +56,9 @@ REVOKE CONNECT ON DATABASE envmonitor_dev, envmonitor_test FROM PUBLIC;
 | 静态构建与统一运行 | 先执行 `.\scripts\envmonitor.ps1 Build`，再执行 `.\scripts\envmonitor.ps1 Serve` | [统一 Web](http://127.0.0.1:8088/) · [API 文档](http://127.0.0.1:8088/docs) |
 | 桌面启动控制台 | 完成 Build 后执行 `.\scripts\envmonitor.ps1 Console` | 点击「启动服务」，就绪后自动打开浏览器 |
 
-脚本模式在启动窗口按 **Ctrl+C** 停止。控制台可点击「停止服务」，关闭控制台会停止自身管理的服务。关闭浏览器只关闭页面。若 8088 已占用，`Serve` 和 `Console` 可指定 `-Port 8089` 或其他空闲端口。运行默认选择开发库，使用 `-Database Test` 可在测试库操作虚拟项目。
+脚本模式在启动窗口按 **Ctrl+C** 停止。控制台提供启动、停止、重启、打开实验工作台和复制地址。关闭控制台会停止其管理的 Web 服务，关闭浏览器只关闭页面。每个工作区同时运行一个控制台和一个 Web 服务。若 8088 被其他程序占用，`Serve` 和 `Console` 可指定 `-Port 8089` 或其他空闲端口。运行默认选择开发库，使用 `-Database Test` 可在测试库操作虚拟项目。
+
+控制台的「检查数据库」会显示配置、连接、初始化和迁移版本状态。「查看运行日志」可打开近期运行记录并复制或导出。日志在 Git 忽略的 `runtime/` 中轮换，保留当前文件和上一份文件，每份最多 256 KiB。
 
 若本机会话限制脚本执行，可使用 `powershell -ExecutionPolicy Bypass -File .\scripts\envmonitor.ps1 Dev`，对其他操作替换末尾命令即可。
 
