@@ -1,11 +1,15 @@
 [project]
 name = "envmonitor"
 version = "0.0.0"
-description = "EnvMonitor local demonstration service"
+description = "EnvMonitor local laboratory management"
 requires-python = ">=3.14,<3.15"
 dependencies = [
+    "alembic>=1.17,<2",
+    "argon2-cffi>=25.1,<26",
     "fastapi>=0.116,<1",
+    "psycopg[binary]>=3.3,<4",
     "pydantic>=2.11,<3",
+    "sqlalchemy>=2.0.44,<2.1",
     "uvicorn>=0.35,<1",
 ]
 

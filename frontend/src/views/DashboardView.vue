@@ -1,16 +1,36 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { onMounted, ref } from 'vue'
 import { Collection, Finished, FolderOpened, Operation, Plus } from '@element-plus/icons-vue'
 import ProjectTable from '../components/ProjectTable.vue'
-import { projects } from '../projects'
+import { message } from '../api'
+import { overview } from '../projects'
+import type { Project } from '../projects'
 
-const recent = computed(() => projects.slice(0, 5))
-const metrics = computed(() => [
-  { label: '进行中项目', value: projects.filter((project) => project.status === '进行中').length, icon: FolderOpened, color: 'teal' },
-  { label: '待测任务', value: projects.reduce((sum, project) => sum + project.pendingTasks, 0), icon: Collection, color: 'blue' },
-  { label: '实验中批次', value: projects.reduce((sum, project) => sum + project.activeBatches, 0), icon: Operation, color: 'lilac' },
-  { label: '待确认结果', value: projects.reduce((sum, project) => sum + project.pendingResults, 0), icon: Finished, color: 'amber' },
-])
+const recent = ref<Project[]>([])
+const active = ref<number | null>(null)
+const loading = ref(true)
+const error = ref('')
+const pending = [
+  { label: '待测任务', icon: Collection, color: 'blue' },
+  { label: '实验中批次', icon: Operation, color: 'lilac' },
+  { label: '待确认结果', icon: Finished, color: 'amber' },
+]
+
+async function load() {
+  loading.value = true
+  error.value = ''
+  try {
+    const data = await overview()
+    recent.value = data.recent
+    active.value = data.active_count
+  } catch (exception) {
+    error.value = message(exception)
+  } finally {
+    loading.value = false
+  }
+}
+
+onMounted(load)
 </script>
 
 <template>
@@ -26,14 +46,15 @@ const metrics = computed(() => [
     </div>
 
     <section class="overview" aria-label="实验工作概览">
-      <div v-for="item in metrics" :key="item.label" class="metric">
+      <div class="metric">
+        <span class="metric-icon teal"><el-icon :size="21"><FolderOpened /></el-icon></span>
+        <div><div class="metric-label">进行中项目</div><strong>{{ active ?? '—' }}</strong></div>
+      </div>
+      <div v-for="item in pending" :key="item.label" class="metric">
         <span class="metric-icon" :class="item.color">
           <el-icon :size="21"><component :is="item.icon" /></el-icon>
         </span>
-        <div>
-          <div class="metric-label">{{ item.label }}</div>
-          <strong>{{ item.value }}</strong>
-        </div>
+        <div><div class="metric-label">{{ item.label }}</div><span class="metric-pending">待接入</span></div>
       </div>
     </section>
 
@@ -42,8 +63,12 @@ const metrics = computed(() => [
         <h2 id="recent-heading">近期项目</h2>
         <RouterLink class="text-link" to="/projects">查看全部项目</RouterLink>
       </div>
-      <ProjectTable :rows="recent" empty-text="暂无项目" />
+      <p v-if="loading" class="panel-feedback" role="status">正在加载项目…</p>
+      <div v-else-if="error" class="panel-feedback">
+        <p class="feedback-error" role="alert">{{ error }}</p>
+        <el-button @click="load">重新加载</el-button>
+      </div>
+      <ProjectTable v-else :rows="recent" empty-text="暂无项目" />
     </section>
-    <p class="workspace-note"><span class="note-dot"></span>当前展示演示数据</p>
   </div>
 </template>

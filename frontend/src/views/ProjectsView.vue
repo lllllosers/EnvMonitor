@@ -1,30 +1,49 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Plus, Search } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
-import type { FormInstance } from 'element-plus'
+import ProjectFormDialog from '../components/ProjectFormDialog.vue'
 import ProjectTable from '../components/ProjectTable.vue'
-import { createProject, projects, projectStatuses } from '../projects'
-import type { ProjectStatus } from '../projects'
+import { message } from '../api'
+import { createProject, listProjects, projectStatuses } from '../projects'
+import type { Project, ProjectInput, ProjectStatus } from '../projects'
 
 const route = useRoute()
 const router = useRouter()
 const search = ref('')
 const status = ref<ProjectStatus | 'all'>('all')
+const rows = ref<Project[]>([])
+const loading = ref(true)
+const listError = ref('')
+const retry = ref(0)
 const dialog = ref(false)
-const projectForm = ref<FormInstance>()
-const draft = ref({ name: '', description: '' })
-const filtered = computed(() => {
-  const keyword = search.value.trim().toLocaleLowerCase()
-  return projects.filter((project) => (status.value === 'all' || status.value === project.status)
-    && project.name.toLocaleLowerCase().includes(keyword))
-})
+const saving = ref(false)
+const formError = ref('')
+
+watch([search, status, retry], (_value, old, onCleanup) => {
+  const signal = new AbortController()
+  loading.value = true
+  listError.value = ''
+  const task = window.setTimeout(async () => {
+    try {
+      const results = await listProjects(search.value, status.value, signal.signal)
+      if (!signal.signal.aborted) rows.value = results
+    } catch (error) {
+      if (!signal.signal.aborted) listError.value = message(error)
+    } finally {
+      if (!signal.signal.aborted) loading.value = false
+    }
+  }, old.length && search.value !== old[0] ? 240 : 0)
+  onCleanup(() => {
+    window.clearTimeout(task)
+    signal.abort()
+  })
+}, { immediate: true })
 
 function openDialog() {
-  draft.value = { name: '', description: '' }
+  formError.value = ''
   dialog.value = true
-  void nextTick(() => projectForm.value?.clearValidate())
 }
 
 watch(() => route.query.create, (value) => {
@@ -34,13 +53,20 @@ watch(() => route.query.create, (value) => {
   }
 }, { immediate: true })
 
-async function saveProject() {
-  if (!await projectForm.value?.validate().catch(() => false)) return
-  if (!dialog.value) return
-  dialog.value = false
-  const project = createProject(draft.value.name.trim(), draft.value.description.trim())
-  ElMessage.success('演示项目已创建')
-  await router.push(`/projects/${project.id}`)
+async function saveProject(data: ProjectInput) {
+  if (saving.value) return
+  saving.value = true
+  formError.value = ''
+  try {
+    const project = await createProject(data)
+    dialog.value = false
+    ElMessage.success('项目已创建')
+    await router.push(`/projects/${project.id}`)
+  } catch (error) {
+    formError.value = message(error)
+  } finally {
+    saving.value = false
+  }
 }
 </script>
 
@@ -48,46 +74,32 @@ async function saveProject() {
   <div class="page-heading">
     <div>
       <h1>项目管理</h1>
-      <p>查找、浏览或新建演示监测项目。</p>
+      <p>查找、浏览或新建监测项目。</p>
     </div>
     <el-button type="primary" :icon="Plus" @click="openDialog">新建项目</el-button>
   </div>
   <section class="panel" aria-label="项目列表">
     <div class="filters">
       <el-input
-        v-model="search"
-        :prefix-icon="Search"
-        clearable
-        placeholder="搜索项目名称"
-        aria-label="搜索项目名称"
-        class="search-input"
+        v-model="search" :prefix-icon="Search" clearable placeholder="搜索项目名称"
+        aria-label="搜索项目名称" class="search-input" maxlength="100"
       />
       <el-select v-model="status" aria-label="项目状态" class="status-filter">
         <el-option label="全部状态" value="all" />
         <el-option v-for="item in projectStatuses" :key="item" :label="item" :value="item" />
       </el-select>
-      <span class="filter-count" role="status">共 {{ filtered.length }} 个项目</span>
+      <span v-if="!loading && !listError" class="filter-count" role="status">共 {{ rows.length }} 个项目</span>
     </div>
-    <ProjectTable :rows="filtered" empty-text="没有符合条件的项目" />
+    <p v-if="loading" class="panel-feedback" role="status">正在加载项目…</p>
+    <div v-else-if="listError" class="panel-feedback">
+      <p class="feedback-error" role="alert">{{ listError }}</p>
+      <el-button @click="retry++">重新加载</el-button>
+    </div>
+    <ProjectTable
+      v-else :rows="rows"
+      :empty-text="search.trim() || status !== 'all' ? '没有符合条件的项目' : '暂无项目，可新建第一个项目'"
+    />
   </section>
 
-  <el-dialog v-model="dialog" title="新建演示项目" width="min(520px, 92vw)" destroy-on-close>
-    <p class="dialog-note">新增项目只保留在当前页面会话中。</p>
-    <el-form ref="projectForm" :model="draft" label-position="top" @submit.prevent="saveProject">
-      <el-form-item
-        label="项目名称"
-        prop="name"
-        :rules="[{ required: true, whitespace: true, message: '请输入项目名称', trigger: 'blur' }]"
-      >
-        <el-input v-model="draft.name" placeholder="输入项目名称" maxlength="100" />
-      </el-form-item>
-      <el-form-item label="项目说明">
-        <el-input v-model="draft.description" type="textarea" :rows="3" maxlength="500" placeholder="选填" />
-      </el-form-item>
-      <div class="dialog-actions">
-        <el-button @click="dialog = false">取消</el-button>
-        <el-button type="primary" native-type="submit">创建项目</el-button>
-      </div>
-    </el-form>
-  </el-dialog>
+  <ProjectFormDialog v-model="dialog" :saving="saving" :error="formError" @submit="saveProject" />
 </template>

@@ -1,28 +1,36 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import { Expand, Fold, SwitchButton } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
 import { useRouter } from 'vue-router'
+import { account, connection, logout, message, request } from '../api'
 import { navigation } from '../navigation'
 
 const router = useRouter()
 const collapsed = ref(false)
-const service = ref('正在连接')
+const exiting = ref(false)
 
-onMounted(async () => {
-  try {
-    const response = await fetch('/api/v1/info', { signal: AbortSignal.timeout(5000) })
-    if (!response.ok) throw new Error('服务响应异常')
-    const info = await response.json()
-    if (info.name !== 'EnvMonitor' || info.mode !== 'demo') throw new Error('服务信息异常')
-    service.value = '服务已连接'
-  } catch {
-    service.value = '服务未连接'
-  }
+function checkService() {
+  void request('/health/database').catch(() => undefined)
+}
+
+onMounted(() => {
+  checkService()
+  window.addEventListener('focus', checkService)
 })
+onUnmounted(() => window.removeEventListener('focus', checkService))
 
-function exitDemo() {
-  sessionStorage.removeItem('envmonitor-demo')
-  void router.replace('/login')
+async function exit() {
+  if (exiting.value) return
+  exiting.value = true
+  try {
+    await logout()
+    await router.replace('/login')
+  } catch (error) {
+    ElMessage.error(message(error))
+  } finally {
+    exiting.value = false
+  }
 }
 </script>
 
@@ -43,7 +51,7 @@ function exitDemo() {
           :to="item.path"
           :title="item.title"
           :aria-label="item.title"
-          :class="{ selected: item.path === '/' ? $route.path === '/' : $route.path.startsWith(item.path) }"
+          :class="{ selected: $route.path === item.path || $route.path.startsWith(item.path + '/') }"
         >
           <el-icon :size="19"><component :is="item.icon" /></el-icon>
           <span v-if="!collapsed">{{ item.title }}</span>
@@ -68,10 +76,10 @@ function exitDemo() {
         </div>
         <div class="topbar-tools">
           <span class="service" role="status">
-            <i :class="{ connected: service === '服务已连接' }"></i>{{ service }}
+            <i :class="{ connected: connection === '服务已连接' }"></i>{{ connection }}
           </span>
-          <span class="demo-label">演示模式</span>
-          <button class="icon-button" type="button" title="退出演示" aria-label="退出演示" @click="exitDemo">
+          <span v-if="account" class="account-label" :title="account.username">{{ account.username }}</span>
+          <button class="icon-button" type="button" title="退出登录" aria-label="退出登录" :disabled="exiting" @click="exit">
             <el-icon :size="18"><SwitchButton /></el-icon>
           </button>
         </div>

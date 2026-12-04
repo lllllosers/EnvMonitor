@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { futureModules } from './navigation'
+import { account, restoreAccount } from './api'
 import WorkspaceLayout from './components/WorkspaceLayout.vue'
 import LoginView from './views/LoginView.vue'
 import DashboardView from './views/DashboardView.vue'
@@ -36,11 +37,10 @@ export const router = createRouter({
   ],
 })
 
-router.beforeEach((to) => {
-  // This flag only remembers the demo entrance for the current browser tab.
-  if (to.path !== '/login' && sessionStorage.getItem('envmonitor-demo') !== 'entered') {
-    return { path: '/login', query: { next: to.fullPath } }
-  }
+router.beforeEach(async (to) => {
+  if (!account.value) await restoreAccount()
+  if (to.path === '/login') return account.value ? '/' : undefined
+  if (!account.value) return { path: '/login', query: { next: to.fullPath } }
 })
 
 router.afterEach((to) => {
