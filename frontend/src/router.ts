@@ -1,0 +1,48 @@
+import { createRouter, createWebHistory } from 'vue-router'
+import { futureModules } from './navigation'
+import WorkspaceLayout from './components/WorkspaceLayout.vue'
+import LoginView from './views/LoginView.vue'
+import DashboardView from './views/DashboardView.vue'
+import ProjectsView from './views/ProjectsView.vue'
+import ProjectDetailView from './views/ProjectDetailView.vue'
+import FutureView from './views/FutureView.vue'
+
+export const router = createRouter({
+  history: createWebHistory(),
+  scrollBehavior: () => ({ top: 0 }),
+  routes: [
+    { path: '/login', component: LoginView, meta: { title: '登录' } },
+    {
+      path: '/',
+      component: WorkspaceLayout,
+      children: [
+        { path: '', component: DashboardView, meta: { title: '工作台' } },
+        { path: 'projects', component: ProjectsView, meta: { title: '项目管理' } },
+        { path: 'projects/:id', component: ProjectDetailView, meta: { title: '项目详情' } },
+        ...futureModules.map(({ path, title, scope, icon }) => ({
+          path: path.slice(1),
+          component: FutureView,
+          props: { title, scope, icon },
+          meta: { title },
+        })),
+        {
+          path: ':pathMatch(.*)*',
+          component: FutureView,
+          props: { title: '页面不存在', scope: '请从导航选择要打开的页面。' },
+          meta: { title: '页面不存在' },
+        },
+      ],
+    },
+  ],
+})
+
+router.beforeEach((to) => {
+  // This flag only remembers the demo entrance for the current browser tab.
+  if (to.path !== '/login' && sessionStorage.getItem('envmonitor-demo') !== 'entered') {
+    return { path: '/login', query: { next: to.fullPath } }
+  }
+})
+
+router.afterEach((to) => {
+  document.title = `${String(to.meta.title ?? '环境监测实验管理系统')} · EnvMonitor`
+})

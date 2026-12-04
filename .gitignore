@@ -1,0 +1,27 @@
+# Local dependencies and tool caches
+.venv/
+.tooling/
+node_modules/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.vite/
+dist/
+
+# Local configuration, data, and credentials
+.env
+.env.*
+*.local
+*.local.*
+*.pem
+*.key
+*.pfx
+*.log
+/runtime/
+/data/
+/backups/
+*.dump
+*.bak
+*.sql
+*.sqlite*
+*.db

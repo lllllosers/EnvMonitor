@@ -1,0 +1,20 @@
+[project]
+name = "envmonitor"
+version = "0.0.0"
+description = "EnvMonitor local demonstration service"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "fastapi>=0.116,<1",
+    "pydantic>=2.11,<3",
+    "uvicorn>=0.35,<1",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28,<1",
+    "pytest>=8.4,<9",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
