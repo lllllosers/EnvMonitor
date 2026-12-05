@@ -19,6 +19,10 @@ export interface SamplePreview {
   category?: string
   actual_category?: string
   actual_site_name?: string
+  actual_site_code?: string
+  bottle_name?: string
+  indicator_names?: string[]
+  preview_token?: string
   year_month?: string
   marker?: string
   suffix?: string

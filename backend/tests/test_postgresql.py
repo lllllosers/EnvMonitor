@@ -484,6 +484,11 @@ def test_sample_receipts_recognition_history_and_protection(isolated_engine, tmp
         assert response.status_code == 201, response.json()
         return response.json()
 
+    def confirmed_receipt(path, data):
+        response = write("POST", path.removesuffix("/receipts") + "/preview", {"samples": data["samples"]})
+        assert response.status_code == 200
+        return {**data, "preview_tokens": [row["preview_token"] for row in response.json()]}
+
     series = create("/reference/series", {"name": "虚拟长期系列"}, admin)
     project_data = {"name": "虚拟例行监测", "series_id": series["id"], "business_year": 2026,
                     "period_type": "月度", "period_month": 12, "business_type": "例行监测",
@@ -549,7 +554,8 @@ def test_sample_receipts_recognition_history_and_protection(isolated_engine, tmp
              "samples": [sample, sample], "checklist_status": "未收到"}
     receipts = "/samples" + project_path + "/receipts"
     assert write("POST", receipts, batch).status_code == 409
-    confirmed = {**batch, "confirm_duplicates": True}
+    confirmed = confirmed_receipt(receipts, {**batch, "confirm_duplicates": True})
+    assert write("POST", receipts, {**confirmed, "confirm_duplicates": False}).status_code == 409
     retry_client = logged_in("m1c_virtual_lab")
     with ThreadPoolExecutor(max_workers=2) as pool:
         attempts = [pool.submit(create, receipts, confirmed, client) for client in (lab, retry_client)]
@@ -563,27 +569,34 @@ def test_sample_receipts_recognition_history_and_protection(isolated_engine, tmp
     assert lab.get(base + project_path).json()["received_count"] == 2
     assert write("PATCH", "/samples/receipts/" + result["receipt_id"] + "/checklist", {"checklist_status": "已核对"}).status_code == 200
     assert lab.get(base + "/samples/" + rows[0]["id"]).json()["checklist_status"] == "已核对"
-    second_batch = create(receipts, {"request_id": str(uuid4()), "samples": [{"original_code": digits}]})
+    second_batch = create(receipts, confirmed_receipt(receipts, {
+        "request_id": str(uuid4()), "samples": [{"original_code": digits}],
+    }))
     assert second_batch["receipt_id"] != result["receipt_id"]
     assert lab.get(base + project_path).json()["pending_count"] == 1
 
-    cross = create("/samples/projects/" + other["id"] + "/receipts", {
+    cross_path = "/samples/projects/" + other["id"] + "/receipts"
+    cross = create(cross_path, confirmed_receipt(cross_path, {
         "request_id": str(uuid4()), "confirm_duplicates": True, "samples": [sample],
-    })
+    }))
     assert cross["receipt_id"]
     assert "其他项目" in preview(project["id"], sample["original_code"])[0]["duplicates"][-1]
     assert lab.get(base + "/samples", params={"site_id": river["id"]}).json()["total"] == 3
     assert lab.get(base + "/samples", params={"site_id": river["id"], "series_id": series["id"], "business_year": 2027}).json()["total"] == 1
     assert lab.get(base + "/samples", params={"unlinked": True, "search": digits}).json()["rows"][0]["original_code"] == digits
 
-    invalid_batch = {"request_id": str(uuid4()), "samples": [
-        {"original_code": "虚拟待回滚瓶"}, {"original_code": "虚拟错误瓶", "category": "污水", "site_id": river["id"]},
-    ]}
-    assert write("POST", receipts, invalid_batch).status_code == 422
+    invalid_batch = confirmed_receipt(receipts, {"request_id": str(uuid4()), "samples": [
+        {"original_code": "虚拟待回滚瓶"}, {"original_code": "虚拟错误瓶", "category": "地表水", "site_id": river["id"]},
+    ]})
+    invalid_batch["samples"][1]["category"] = "污水"
+    assert write("POST", receipts, invalid_batch).status_code == 409
     assert lab.get(base + "/samples", params={"search": "虚拟待回滚瓶"}).json()["total"] == 0
+    invalid_combo = confirmed_receipt(receipts, {
+        "request_id": str(uuid4()), "samples": [{"original_code": "虚拟停用冲突", "bottle_id": bottle["id"]}],
+    })
     assert write("PATCH", f"/reference/indicators/{indicator['id']}/status", {"active": False}, admin).status_code == 200
-    invalid_combo = {"request_id": str(uuid4()), "samples": [{"original_code": "虚拟停用冲突", "bottle_id": bottle["id"]}]}
-    assert write("POST", receipts, invalid_combo).status_code == 422
+    conflict = write("POST", receipts, invalid_combo)
+    assert conflict.status_code == 409 and "停用指标" in conflict.json()["detail"]
     assert write("DELETE", "/reference/bottles/" + bottle["id"], client=admin).status_code == 409
 
     site_path = "/reference/sites/" + river["id"]
@@ -608,6 +621,113 @@ def test_sample_receipts_recognition_history_and_protection(isolated_engine, tmp
                              .order_by(ReferenceChange.changed_at)).all()
         assert [entry.action for entry in entries] == ["receive", "edit", "cancel"]
         assert entries[1].changes["reason"]["to"] == "虚拟补记"
+
+
+
+@pytest.fixture
+def r06_admin(isolated_engine, tmp_path):
+    migrate(isolated_engine, "test")
+    password = secrets.token_urlsafe(18)
+    with Session(isolated_engine) as db:
+        initialize_admin(db, "r06_virtual_admin", password)
+    client = TestClient(create_app(tmp_path, profile="test", engine=isolated_engine), base_url=BASE_URL)
+    assert client.post("/api/v1/auth/login", headers=ORIGIN,
+                       json={"username": "r06_virtual_admin", "password": password}).status_code == 200
+    return client
+
+
+def test_receipt_rejects_changed_preview_and_replays_success(isolated_engine, r06_admin):
+    client = r06_admin
+    project = client.post("/api/v1/projects", headers=ORIGIN, json={"name": "虚拟预览核对项目"}).json()
+    prefix = f"/api/v1/samples/projects/{project['id']}"
+
+    def create_site(code):
+        response = client.post("/api/v1/reference/sites", headers=ORIGIN,
+                               json={"name": f"虚拟点位{code}", "category": "地表水", "code": code})
+        assert response.status_code == 201
+        return response.json()["id"]
+
+    def enabled(site_id, active):
+        assert client.patch(f"/api/v1/reference/sites/{site_id}/status", headers=ORIGIN,
+                            json={"active": active}).status_code == 200
+
+    def prepare(*rows, request_id=None):
+        response = client.post(prefix + "/preview", headers=ORIGIN, json={"samples": rows})
+        assert response.status_code == 200
+        previews = response.json()
+        return {"request_id": request_id or str(uuid4()), "samples": rows,
+                "preview_tokens": [row["preview_token"] for row in previews]}, previews
+
+    def assert_changed(batch, expected_count):
+        receipt = client.post(prefix + "/receipts", headers=ORIGIN, json=batch)
+        assert receipt.status_code == 409 and "重新预览" in receipt.json()["detail"]
+        assert client.get("/api/v1/samples").json()["total"] == expected_count
+        with isolated_engine.connect() as connection:
+            assert not connection.scalar(text("SELECT EXISTS (SELECT 1 FROM sample_receipts WHERE id = :id)"),
+                                         {"id": UUID(batch["request_id"])})
+
+    point_id = create_site("01")
+    batch, preview = prepare({"original_code": "虚拟未识别"}, {"original_code": "202612DB01"})
+    assert preview[1]["actual_site_id"] == point_id
+    enabled(point_id, False)
+    assert_changed(batch, 0)
+    with isolated_engine.connect() as connection:
+        assert connection.scalar(text("SELECT count(*) FROM reference_changes WHERE action = 'receive'")) == 0
+    enabled(point_id, True)
+
+    manual, _ = prepare({"original_code": "虚拟手动编号", "site_id": point_id, "auto_match": False})
+    assert client.put(f"/api/v1/reference/sites/{point_id}", headers=ORIGIN, json={
+        "name": "虚拟新代码点位", "category": "地表水", "code": "02",
+    }).status_code == 200
+    assert_changed(manual, 0)
+
+    unmatched, first = prepare({"original_code": "202612DB09"})
+    assert first[0]["actual_site_id"] is None
+    added = create_site("09")
+    assert_changed(unmatched, 0)
+    updated, newer = prepare(*unmatched["samples"], request_id=unmatched["request_id"])
+    assert newer[0]["actual_site_id"] == added
+    registered = client.post(prefix + "/receipts", headers=ORIGIN, json=updated)
+    assert registered.status_code == 201
+    assert client.get("/api/v1/samples").json()["rows"][0]["site_id"] == added
+
+    enabled(added, False)
+    replay = client.post(prefix + "/receipts", headers=ORIGIN, json=updated)
+    assert replay.status_code == 201 and replay.json() == registered.json()
+    assert client.get("/api/v1/samples").json()["total"] == 1
+
+    other, outcome = prepare({"original_code": "202612DB02", "blind": True},
+                             {"original_code": "202612DB002", "auto_match": False, "category": "地表水"})
+    assert all(row["actual_site_id"] is None for row in outcome)
+    assert client.post(prefix + "/receipts", headers=ORIGIN, json=other).status_code == 201
+
+
+def test_groundwater_targets_preserve_legacy_and_use_existing_fields(r06_admin):
+    client = r06_admin
+    base = "/api/v1/reference"
+    grounds = client.get(base + "/water-categories").json()["groundwater_targets"]
+    assert grounds == ["Ⅰ类", "Ⅱ类", "Ⅲ类", "Ⅳ类", "Ⅴ类", "待确认"]
+    old = {"name": "虚拟地下水点", "category": "地下水", "code": "001",
+           "evaluation_basis": "GB/T 14848—2017 地下水质量标准", "quality_target": "虚拟历史目标表述"}
+    created = client.post(base + "/sites", headers=ORIGIN, json=old)
+    assert created.status_code == 201
+    site = base + "/sites/" + created.json()["id"]
+    assert client.put(site, headers=ORIGIN, json={**old, "notes": "虚拟补记"}).status_code == 200
+    assert client.get(site).json()["quality_target"] == old["quality_target"]
+
+    extended = {"text": "水样类别\t点位编号\t点位名称\t评价标准或依据\t水质目标或排放级别\n"
+                        "地下水\t002\t虚拟标准点\tGB/T 14848—2017 地下水质量标准\tⅡ类\n"
+                        "地下水\t003\t虚拟特殊点\t虚拟其他依据\t虚拟特殊目标"}
+    preview = client.post(base + "/sites/import/preview", headers=ORIGIN, json=extended).json()
+    assert [row["quality_target"] for row in preview] == ["Ⅱ类", "虚拟特殊目标"]
+    assert all(not row["errors"] for row in preview)
+    assert client.post(base + "/sites/import", headers=ORIGIN, json=extended).json() == {"created": 2}
+    assert client.post(base + "/sites", headers=ORIGIN, json={
+        **old, "category": "地表水",
+    }).status_code == 422
+    assert client.post(base + "/sites", headers=ORIGIN, json={
+        **old, "category": "污水", "evaluation_basis": "虚拟排放标准", "quality_target": "虚拟排放级别",
+    }).status_code == 201
 
 
 def test_business_guard_blocks_invalid_database_before_ordinary_writes(isolated_engine, tmp_path):

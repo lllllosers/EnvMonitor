@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ApiError, message, request } from '../api'
 import { checklistStates, emptySample, samplePasteHeader, samplePayload, sampleRequest, toLocalTime,
@@ -26,6 +26,8 @@ const payloadFrozen = ref('')
 const quickInput = ref<HTMLInputElement>()
 const previewRevision = ref(0)
 const edited = ref<number>()
+const previewReady = computed(() => previews.value.length === drafts.value.length &&
+  previews.value.every((row) => row.preview_token && !row.error))
 
 watch(open, async (visible) => {
   if (!visible) return
@@ -60,6 +62,13 @@ function removeRow(index: number) {
   edited.value = undefined
 }
 
+function indicatorNames(row: SampleDraft, preview?: SamplePreview) {
+  const names = preview?.indicator_names ?? row.indicator_ids.map(
+    id => props.options.indicators.find(item => item.id === id)?.name ?? id,
+  )
+  return names.join('、')
+}
+
 async function copyHeader() {
   try {
     await navigator.clipboard.writeText(samplePasteHeader)
@@ -88,6 +97,9 @@ async function addPasted() {
 
 async function showPreview(showErrors = true) {
   if (!drafts.value.length) return
+  if (showErrors) error.value = ''
+  previews.value = []
+  confirmed.value = false
   await nextTick()
   const revision = ++previewRevision.value
   try {
@@ -102,6 +114,7 @@ async function showPreview(showErrors = true) {
 
 async function submit() {
   if (!drafts.value.length || busy.value) return
+  if (!payloadFrozen.value && !previewReady.value) return
   if (!payloadFrozen.value && (quick.value.trim() || pasted.value.trim())) {
     error.value = '还有编号或粘贴资料未加入清单，请先加入或清除。'
     return
@@ -113,6 +126,7 @@ async function submit() {
       ...meta.value, receiver_id: meta.value.receiver_id || null,
       received_at: meta.value.received_at ? new Date(meta.value.received_at).toISOString() : null,
       request_id: requestId.value, confirm_duplicates: confirmed.value, samples: drafts.value.map(samplePayload),
+      preview_tokens: previews.value.map((row) => row.preview_token),
     })
     payloadFrozen.value = payload
     const result = await request<{ count: number }>('/samples/projects/' + props.projectId + '/receipts', { method: 'POST', body: payload })
@@ -124,7 +138,11 @@ async function submit() {
     error.value = message(cause)
     if (cause instanceof ApiError && cause.status >= 400 && cause.status < 500) {
       payloadFrozen.value = ''
-      if (cause.status === 409) await showPreview(false)
+      if (cause.status === 409) {
+        previewRevision.value++
+        previews.value = []
+        confirmed.value = false
+      }
     } else {
       error.value += ' 提交结果待确认，请重试同一次接收，避免重复建单。'
     }
@@ -176,10 +194,14 @@ async function close(done: () => void) {
       <li v-for="(row, index) in drafts" :key="index">
         <div class="receipt-row">
           <div><strong>{{ row.original_code }}</strong>
-            <p v-if="previews[index]">{{ [previews[index]?.actual_category, previews[index]?.actual_site_name, previews[index]?.status].filter(Boolean).join(' · ') }}</p>
+            <p v-if="previews[index] && !previews[index]?.error">
+              {{ [previews[index]?.actual_category || '待确认', previews[index]?.actual_site_code || '未关联点位',
+                previews[index]?.actual_site_name, previews[index]?.status].filter(Boolean).join(' · ') }}
+            </p>
             <p v-if="previews[index]?.duplicates.length" class="reference-error">{{ previews[index]?.duplicates.join(' · ') }}</p>
             <p v-if="previews[index]?.error" class="reference-error">{{ previews[index]?.error }}</p>
-            <p v-if="row.indicator_ids.length">拟检：{{ row.indicator_ids.map(id => options.indicators.find(item => item.id === id)?.name).join('、') }}</p>
+            <p v-if="previews[index]?.bottle_name">分瓶组合：{{ previews[index]?.bottle_name }}</p>
+            <p v-if="row.indicator_ids.length">拟检：{{ indicatorNames(row, previews[index]) }}</p>
           </div>
           <div class="reference-actions">
             <el-button text :disabled="busy || !!payloadFrozen" @click="edited = edited === index ? undefined : index">{{ edited === index ? '完成调整' : '调整' }}</el-button>
@@ -196,7 +218,7 @@ async function close(done: () => void) {
     <template #footer>
       <el-button :disabled="busy || !drafts.length || !!payloadFrozen" @click="showPreview()">重新预览</el-button>
       <el-button type="primary" :loading="busy"
-        :disabled="!drafts.length || (!payloadFrozen && (previews.length !== drafts.length || previews.some(row => row.error) || (previews.some(row => row.duplicates.length) && !confirmed)))"
+        :disabled="!drafts.length || (!payloadFrozen && (!previewReady || (previews.some(row => row.duplicates.length) && !confirmed)))"
         @click="submit">{{ payloadFrozen ? '重试同一次接收' : '确认接收 ' + drafts.length + ' 瓶' }}</el-button>
     </template>
   </el-dialog>

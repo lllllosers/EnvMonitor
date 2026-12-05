@@ -3,7 +3,10 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Plus } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { account, message, request } from '../api'
-import { catalogs, recordLabel, surfaceStandard, type ReferenceRecord, type WaterOptions } from '../reference'
+import {
+  catalogs, groundwaterStandard, groundwaterStandardUrl, isGroundwaterStandard, recordLabel,
+  surfaceStandard, type ReferenceRecord, type WaterOptions,
+} from '../reference'
 import SiteImportDialog from '../components/SiteImportDialog.vue'
 import ReferenceActions from '../components/ReferenceActions.vue'
 
@@ -32,7 +35,7 @@ const query = ref('')
 const status = ref('all')
 const category = ref<string>()
 const favoritesOnly = ref(false)
-const waterOptions = ref<WaterOptions>({ codes: {}, surface_targets: [], site_import_headers: [] })
+const waterOptions = ref<WaterOptions>({ codes: {}, surface_targets: [], groundwater_targets: [], site_import_headers: [] })
 const waterCategories = computed(() => Object.keys(waterOptions.value.codes))
 const equipmentChoices = ref<string[]>([])
 const page = ref(1)
@@ -55,6 +58,13 @@ const editing = ref<ReferenceRecord>()
 const formOpen = ref(false)
 const importOpen = ref(false)
 const form = ref<Record<string, string>>({})
+const targetOptions = computed(() => {
+  if (form.value.category === '地表水') return waterOptions.value.surface_targets
+  if (form.value.category !== '地下水' || !isGroundwaterStandard(form.value.evaluation_basis ?? '')) return []
+  const grades = waterOptions.value.groundwater_targets
+  const current = form.value.quality_target
+  return current && !grades.includes(current) ? [...grades, current] : grades
+})
 const chosen = ref<string[]>([])
 const methodCategories = ref<string[]>([])
 const inspecting = ref<ReferenceRecord>()
@@ -398,9 +408,12 @@ function fillV1850() {
             <el-select v-else-if="field.kind === 'waters'" v-model="methodCategories" :aria-label="field.label" multiple placeholder="待确认">
               <el-option v-for="water in waterCategories" :key="water" :label="water" :value="water" />
             </el-select>
-            <el-select v-else-if="field.kind === 'target' && form.category === '地表水'" v-model="form[field.key]"
-              :aria-label="field.label" clearable value-on-clear="" placeholder="选择水质目标">
-              <el-option v-for="target in waterOptions.surface_targets" :key="target" :label="target" :value="target" />
+            <el-select v-else-if="field.kind === 'target' && targetOptions.length" v-model="form[field.key]"
+              :aria-label="field.label" :empty-values="form.category === '地下水' ? [null, undefined] : undefined"
+              :filterable="form.category === '地下水'" :allow-create="form.category === '地下水'"
+              clearable value-on-clear="" placeholder="选择水质目标">
+              <el-option v-if="form.category === '地下水'" label="留空" value="" />
+              <el-option v-for="target in targetOptions" :key="target" :label="target" :value="target" />
             </el-select>
             <el-select v-else-if="field.kind === 'indicator'" v-model="form[field.key]" filterable
               :aria-label="field.label" placeholder="选择检测指标">
@@ -414,6 +427,8 @@ function fillV1850() {
               :maxlength="field.max" :placeholder="field.kind === 'target' && form.category === '污水' ? '填写实际排放级别或限值类别' : undefined" />
             <el-button v-if="field.kind === 'basis' && form.category === '地表水'" text
               @click="form.evaluation_basis = surfaceStandard">填入 GB 3838—2002</el-button>
+            <el-button v-else-if="field.kind === 'basis' && form.category === '地下水'" text
+              @click="form.evaluation_basis = groundwaterStandard">填入 GB/T 14848—2017</el-button>
           </el-form-item>
         </div>
         <label v-if="changesMethodIdentity" class="reference-correction">
@@ -438,6 +453,9 @@ function fillV1850() {
           </template>
           <dt>状态</dt><dd>{{ inspecting.active ? '启用' : '停用' }}</dd>
         </dl>
+        <p v-if="sites && inspecting.category === '地下水' && isGroundwaterStandard(String(inspecting.evaluation_basis))">
+          <a class="text-link" :href="groundwaterStandardUrl" target="_blank" rel="noopener noreferrer">查看地下水质量标准（新窗口）</a>
+        </p>
         <RouterLink v-if="sites" class="reference-detail-link" :to="{ path: '/samples', query: { site_id: inspecting.id } }">
           查看此点位历史样品
         </RouterLink>

@@ -1,9 +1,12 @@
 """Physical bottle registration and receipt audit."""
 import csv
+import hmac
+import json
 from collections import Counter
 from datetime import date
 from hashlib import sha256
 from io import StringIO
+from secrets import token_bytes
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -30,6 +33,8 @@ OriginalCode = Annotated[str, StringConstraints(min_length=1, max_length=160, pa
 Reason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500, pattern=r"^[^\x00]*$")]
 Checklist = Literal["未收到", "待核对", "已核对"]
 SampleStatus = Literal["已接收", "待核对", "已取消"]
+PreviewToken = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+PREVIEW_KEY = token_bytes(32)
 
 
 class SampleInput(StrictInput):
@@ -74,6 +79,7 @@ class ReceiptInput(BatchPreview):
     checklist_status: Checklist = "未收到"
     notes: Note = ""
     confirm_duplicates: bool = False
+    preview_tokens: list[PreviewToken] = Field(default_factory=list, max_length=500)
 
 
 class ChecklistInput(StrictInput):
@@ -139,6 +145,7 @@ def resolve_indicators(db: Session, data: SampleInput, previous: Sample | None =
     old_names = {item["id"]: item["name"] for item in previous.indicator_snapshot} if previous is not None else {}
     ids = data.indicator_ids
     bottle_name = ""
+    bottle_members: list[UUID] = []
     if data.bottle_id:
         bottle = db.get(BottleCombination, data.bottle_id, with_for_update={"read": True})
         retained = previous is not None and data.bottle_id == previous.bottle_id
@@ -146,18 +153,19 @@ def resolve_indicators(db: Session, data: SampleInput, previous: Sample | None =
             raise HTTPException(status_code=422, detail="所选分瓶组合不存在或已停用，请调整选择。")
         bottle_name = previous.bottle_name if retained else bottle.name
         if not retained:
+            bottle_members = sorted(item.id for item in bottle.indicators)
             try:
-                active_indicators(db, [item.id for item in bottle.indicators], [])
+                active_indicators(db, bottle_members, [])
             except HTTPException as exc:
                 raise HTTPException(status_code=422, detail="分瓶组合包含停用指标。请调整组合或清除组合后单独选择拟检指标。") from exc
     indicators = active_indicators(db, ids, old_ids)
     snapshot = [{"id": str(item.id), "name": old_names.get(str(item.id), item.name)} for item in indicators]
-    return indicators, snapshot, bottle_name
+    return indicators, snapshot, bottle_name, bottle_members
 
 
-def sample_values(db: Session, project: Project, data: SampleInput, previous: Sample | None = None):
-    category, site_id, snapshot, suggestion = resolve_site(db, project, data, previous)
-    indicators, indicator_snapshot, bottle_name = resolve_indicators(db, data, previous)
+def sample_values(db: Session, project: Project, data: SampleInput, previous: Sample | None = None, *, lock_site: bool = True):
+    category, site_id, snapshot, suggestion = resolve_site(db, project, data, previous, lock=lock_site)
+    indicators, indicator_snapshot, bottle_name, bottle_members = resolve_indicators(db, data, previous)
     confirmed = category and (data.reviewed or (site_id is not None and str(site_id) == suggestion["site_id"]
                                                 and suggestion["status"] == "点位已匹配"))
     if (previous is not None and not data.auto_match and data.original_code == previous.original_code
@@ -171,7 +179,18 @@ def sample_values(db: Session, project: Project, data: SampleInput, previous: Sa
         "indicator_snapshot": indicator_snapshot, "status": "已接收" if confirmed else "待核对",
         "notes": data.notes,
     }
-    return values, indicators
+    return values, indicators, bottle_members
+
+
+def preview_token(project: Project, actor: User, data: SampleInput, values: dict,
+                  bottle_members: list[UUID], duplicates: list[str]) -> str:
+    # A restart invalidates pending previews. Already committed requests are replayed before checking tokens.
+    snapshot = jsonable_encoder({
+        "project_id": project.id, "business_type": project.business_type, "actor_id": actor.id,
+        "input": data, "resolved": values, "bottle_members": bottle_members, "duplicates": duplicates,
+    })
+    encoded = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return hmac.digest(PREVIEW_KEY, encoded, "sha256").hex()
 
 
 def view_sample(sample: Sample, receipt: SampleReceipt, project_name: str, recorder_name: str) -> dict:
@@ -293,16 +312,20 @@ def paste(project_id: UUID, data: PasteInput, db: DbSession, _user: ProjectUser)
 
 
 @router.post("/projects/{project_id}/preview", dependencies=write)
-def preview(project_id: UUID, data: BatchPreview, db: DbSession, _user: ProjectUser) -> list[dict]:
+def preview(project_id: UUID, data: BatchPreview, db: DbSession, actor: ProjectUser) -> list[dict]:
     project = find_project(db, project_id)
     warnings = duplicate_warnings(db, project_id, [row.original_code for row in data.samples])
     result = []
     for row, duplicate in zip(data.samples, warnings, strict=True):
         try:
-            category, site_id, snapshot, suggestion = resolve_site(db, project, row, lock=False)
-            resolve_indicators(db, row)
-            result.append({**suggestion, "actual_category": category, "actual_site_id": site_id,
+            values, _, members = sample_values(db, project, row, lock_site=False)
+            snapshot = values["site_snapshot"]
+            result.append({**values["recognition"], "actual_category": values["category"], "actual_site_id": values["site_id"],
                            "actual_site_name": snapshot["name"] if snapshot else "",
+                           "actual_site_code": snapshot["display_code"] if snapshot else "",
+                           "bottle_name": values["bottle_name"],
+                           "indicator_names": [item["name"] for item in values["indicator_snapshot"]],
+                           "preview_token": preview_token(project, actor, row, values, members, duplicate),
                            "duplicates": duplicate, "error": ""})
         except HTTPException as exc:
             result.append({"duplicates": duplicate, "error": exc.detail})
@@ -312,13 +335,15 @@ def preview(project_id: UUID, data: BatchPreview, db: DbSession, _user: ProjectU
 @router.post("/projects/{project_id}/receipts", dependencies=write, status_code=201)
 def receive(project_id: UUID, data: ReceiptInput, db: DbSession, actor: ProjectUser) -> dict:
     project = find_project(db, project_id, lock=True)
-    digest = sha256(data.model_dump_json(exclude={"request_id", "confirm_duplicates"}).encode()).hexdigest()
+    digest = sha256(data.model_dump_json(exclude={"request_id", "confirm_duplicates", "preview_tokens"}).encode()).hexdigest()
     previous = db.get(SampleReceipt, data.request_id)
     if previous is not None:
         if previous.project_id != project_id or previous.recorded_by != actor.id or previous.request_digest != digest:
             raise HTTPException(status_code=409, detail="接收请求标识已被另一份清单使用，请核对已有接收记录。")
         return {"receipt_id": previous.id, "count": db.scalar(select(func.count()).where(Sample.receipt_id == previous.id))}
 
+    if len(data.preview_tokens) != len(data.samples):
+        raise HTTPException(status_code=409, detail="请重新预览并核对整份清单后再接收。")
     warnings = duplicate_warnings(db, project_id, [row.original_code for row in data.samples])
     if any(warnings) and not data.confirm_duplicates:
         raise HTTPException(status_code=409, detail="存在相同瓶身编号。请核对预览并确认确属不同物理瓶。")
@@ -338,11 +363,13 @@ def receive(project_id: UUID, data: ReceiptInput, db: DbSession, actor: ProjectU
         if getattr(exc.orig, "sqlstate", None) == "23505":
             raise HTTPException(status_code=409, detail="接收请求标识已被使用，请重新核对接收记录。") from None
         raise
-    for line, row in enumerate(data.samples, 1):
+    for line, (row, token, duplicate) in enumerate(zip(data.samples, data.preview_tokens, warnings, strict=True), 1):
         try:
-            values, indicators = sample_values(db, project, row)
+            values, indicators, members = sample_values(db, project, row)
         except HTTPException as exc:
-            raise HTTPException(status_code=exc.status_code, detail=f"第 {line} 瓶：{exc.detail}") from None
+            raise HTTPException(status_code=409, detail=f"第 {line} 瓶：{exc.detail} 请重新预览并核对。") from None
+        if not hmac.compare_digest(token, preview_token(project, actor, row, values, members, duplicate)):
+            raise HTTPException(status_code=409, detail=f"第 {line} 瓶的预览结果已变化，请重新预览并核对。")
         sample = Sample(id=uuid4(), project_id=project_id, receipt_id=receipt.id, updated_by=actor.id,
                         received_at=row.received_at, **values)
         sample.indicators = indicators
@@ -378,7 +405,7 @@ def edit_sample(sample_id: UUID, data: SampleEdit, db: DbSession, actor: Project
     if (sample.original_code != data.original_code and duplicate_warnings(db, project.id, [data.original_code], sample.id)[0]
             and not data.confirm_duplicates):
         raise HTTPException(status_code=409, detail="已有同编号样品，请核对并确认是不同物理瓶。")
-    values, indicators = sample_values(db, project, data, sample)
+    values, indicators, _ = sample_values(db, project, data, sample)
     values["received_at"] = data.received_at
     old = {key: getattr(sample, key) for key in values}
     for key, value in values.items():

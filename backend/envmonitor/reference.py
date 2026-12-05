@@ -302,7 +302,9 @@ def save_record(db: Session, resource: str, model, values: dict, user: User, rec
 
 @router.get("/reference/water-categories")
 def water_options(_user: UserAccount) -> dict:
-    return {"codes": WATER_CODES, "surface_targets": SURFACE_TARGETS, "site_import_headers": list(SITE_HEADERS)}
+    # The standards use the same grade labels. Only surface water has a restricted stored target.
+    return {"codes": WATER_CODES, "surface_targets": SURFACE_TARGETS,
+            "groundwater_targets": SURFACE_TARGETS, "site_import_headers": list(SITE_HEADERS)}
 
 
 @router.get("/reference/equipment/categories")

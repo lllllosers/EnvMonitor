@@ -1,9 +1,16 @@
 export const preferredIndicators = ['氨氮', '亚硝酸盐氮', '总氮', '硫化物', '六价铬']
 export const surfaceStandard = 'GB 3838—2002 地表水环境质量标准'
+export const groundwaterStandard = 'GB/T 14848—2017 地下水质量标准'
+export const groundwaterStandardUrl = 'https://openstd.samr.gov.cn/bzgk/std/newGbInfo?hcno=F745E3023BD5B10B9FB5314E0FFB5523'
+
+export function isGroundwaterStandard(value: string) {
+  return /^GB\s*\/\s*T\s*14848\s*[-—–]\s*2017(?:\s*(?:地下水质量标准|《地下水质量标准》))?$/i.test(value.trim())
+}
 
 export interface WaterOptions {
   codes: Record<string, string>
   surface_targets: string[]
+  groundwater_targets: string[]
   site_import_headers: string[]
 }
 

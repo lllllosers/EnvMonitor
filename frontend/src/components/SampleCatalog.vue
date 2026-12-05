@@ -96,7 +96,7 @@ function show(row: SampleRow) {
 
 function edit() {
   const current = activeRow.value
-  if (!current) return
+  if (!current || saving.value || mode.value !== 'view') return
   draft.value = {
     ...emptySample(), original_code: current.original_code, category: current.category,
     site_id: current.site_id, auto_match: false, blind: current.blind,
@@ -111,30 +111,20 @@ function edit() {
 }
 
 function beginCancellation() {
+  if (saving.value || mode.value !== 'view') return
   mode.value = 'cancel'
   reason.value = ''
   editError.value = ''
 }
 
-async function save() {
+async function persist(operation: (row: SampleRow) => Promise<SampleRow>) {
   if (!activeRow.value || saving.value) return
   const row = activeRow.value
   saving.value = true
   editError.value = ''
   try {
-    if (mode.value === 'edit') {
-      const payload = samplePayload(draft.value)
-      if (draft.value.received_at === toLocalTime(row.received_at)) payload.received_at = row.received_at_override
-      activeRow.value = await sampleRequest<SampleRow>('/' + row.id, 'PUT', {
-        ...payload, reason: reason.value, confirm_duplicates: confirmDuplicates.value,
-      })
-    } else if (mode.value === 'cancel') {
-      await sampleRequest('/' + row.id + '/cancel', 'PATCH', { reason: reason.value })
-      activeRow.value = { ...row, status: '已取消', cancel_reason: reason.value }
-    } else {
-      await sampleRequest('/receipts/' + row.receipt_id + '/checklist', 'PATCH', { checklist_status: check.value })
-      activeRow.value = { ...row, checklist_status: check.value }
-    }
+    activeRow.value = await operation(row)
+    check.value = activeRow.value.checklist_status
     mode.value = 'view'
     ElMessage.success('已保存')
     refresh()
@@ -143,6 +133,42 @@ async function save() {
   } finally {
     saving.value = false
   }
+}
+
+function saveChecklist() {
+  if (mode.value !== 'view' || !activeRow.value || check.value === activeRow.value.checklist_status) return
+  const checklistStatus = check.value
+  return persist(async (row) => {
+    await sampleRequest('/receipts/' + row.receipt_id + '/checklist', 'PATCH', { checklist_status: checklistStatus })
+    return { ...row, checklist_status: checklistStatus }
+  })
+}
+
+function saveCorrection() {
+  if (mode.value !== 'edit' || !reason.value.trim()) return
+  return persist((row) => {
+    const payload = samplePayload(draft.value)
+    if (draft.value.received_at === toLocalTime(row.received_at)) payload.received_at = row.received_at_override
+    return sampleRequest<SampleRow>('/' + row.id, 'PUT', {
+      ...payload, reason: reason.value, confirm_duplicates: confirmDuplicates.value,
+    })
+  })
+}
+
+function confirmCancellation() {
+  if (mode.value !== 'cancel' || !reason.value.trim()) return
+  const cancellationReason = reason.value
+  return persist(async (row) => {
+    await sampleRequest('/' + row.id + '/cancel', 'PATCH', { reason: cancellationReason })
+    return { ...row, status: '已取消', cancel_reason: cancellationReason.trim() }
+  })
+}
+
+function returnToDetails() {
+  if (saving.value || !activeRow.value) return
+  check.value = activeRow.value.checklist_status
+  mode.value = 'view'
+  editError.value = ''
 }
 
 function returnToAll() {
@@ -203,7 +229,8 @@ function dateLabel(value: string) {
       <el-pagination v-if="total > pageSize" v-model:current-page="page" :page-size="pageSize" :total="total" layout="prev, pager, next" :pager-count="5" />
     </template>
     <ReceiptDialog v-if="options && projectRoute" v-model="receiveOpen" :project-id="projectRoute" :options="options" @saved="refresh" />
-    <el-dialog v-model="detailOpen" class="reference-dialog" title="样品详情" :close-on-click-modal="false">
+    <el-dialog v-model="detailOpen" class="reference-dialog" title="样品详情" :close-on-click-modal="false"
+      :close-on-press-escape="!saving" :show-close="!saving">
       <template v-if="activeRow">
         <dl v-if="mode === 'view'" class="reference-detail-fields">
           <dt>瓶身原编号</dt><dd>{{ activeRow.original_code }}</dd>
@@ -221,13 +248,13 @@ function dateLabel(value: string) {
           <dt>样品备注</dt><dd>{{ activeRow.notes || '—' }}</dd>
           <dt>样品状态</dt><dd>{{ activeRow.status }}{{ activeRow.cancel_reason ? ' · ' + activeRow.cancel_reason : '' }}</dd>
           <dt>交接清单</dt><dd class="reference-actions">
-            <select v-model="check" class="entry-input" aria-label="交接清单状态"><option v-for="item in checklistStates" :key="item">{{ item }}</option></select>
-            <el-button :disabled="saving || check === activeRow.checklist_status" @click="save">保存清单状态</el-button>
+            <select v-model="check" :disabled="saving" class="entry-input" aria-label="交接清单状态"><option v-for="item in checklistStates" :key="item">{{ item }}</option></select>
+            <el-button :disabled="saving || check === activeRow.checklist_status" @click="saveChecklist">保存清单状态</el-button>
           </dd>
         </dl>
         <div v-if="mode === 'view' && activeRow.status !== '已取消'" class="reference-actions">
-          <el-button :disabled="!options" @click="edit">纠正样品</el-button>
-          <el-button type="danger" plain @click="beginCancellation">取消误登记</el-button>
+          <el-button :disabled="saving || !options" @click="edit">纠正样品</el-button>
+          <el-button type="danger" :disabled="saving" plain @click="beginCancellation">取消误登记</el-button>
         </div>
         <SampleFields v-if="mode === 'edit' && options" v-model="draft" :options="options" :disabled="saving" />
         <fieldset v-if="mode !== 'view'" class="sample-fields" :disabled="saving">
@@ -235,10 +262,9 @@ function dateLabel(value: string) {
           <label v-if="mode === 'edit' && draft.original_code !== activeRow.original_code" class="reference-correction"><input v-model="confirmDuplicates" type="checkbox" /> 已确认同编号确属不同瓶</label>
         </fieldset>
         <div v-if="mode !== 'view'" class="reference-actions">
-          <el-button :disabled="saving" @click="mode = 'view'; editError = ''">返回详情</el-button>
-          <el-button :type="mode === 'cancel' ? 'danger' : 'primary'" :disabled="!reason.trim()" :loading="saving" @click="save">
-            {{ mode === 'edit' ? '保存纠错' : '确认取消样品' }}
-          </el-button>
+          <el-button :disabled="saving" @click="returnToDetails">返回详情</el-button>
+          <el-button v-if="mode === 'edit'" type="primary" :disabled="!reason.trim()" :loading="saving" @click="saveCorrection">保存纠错</el-button>
+          <el-button v-else-if="mode === 'cancel'" type="danger" :disabled="!reason.trim()" :loading="saving" @click="confirmCancellation">确认取消样品</el-button>
         </div>
       </template>
       <p v-if="editError" class="reference-error" role="alert">{{ editError }}</p>
