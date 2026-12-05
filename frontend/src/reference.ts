@@ -1,12 +1,18 @@
-export const waterCategories = ['地表水', '地下水']
 export const preferredIndicators = ['氨氮', '亚硝酸盐氮', '总氮', '硫化物', '六价铬']
+export const surfaceStandard = 'GB 3838—2002 地表水环境质量标准'
+
+export interface WaterOptions {
+  codes: Record<string, string>
+  surface_targets: string[]
+  site_import_headers: string[]
+}
 
 interface Field {
   key: string
   label: string
   max?: number
   required?: boolean
-  kind?: 'water' | 'indicator' | 'indicators' | 'textarea'
+  kind?: 'water' | 'waters' | 'indicator' | 'indicators' | 'textarea' | 'target' | 'basis'
 }
 
 interface Catalog {
@@ -23,10 +29,15 @@ const code: Field = { key: 'code', label: '编号', max: 64, required: true }
 
 export const catalogs: Catalog[] = [
   {
-    key: 'sites', label: '监测点位', title: '监测点位', search: '按点位名称或编号搜索',
+    key: 'sites', label: '监测点位', title: '监测点位', search: '按名称、编号、完整代码或地区搜索',
     fields: [
       { ...name, label: '点位名称' }, { ...code, label: '点位编号' },
-      { key: 'category', label: '水样类别', kind: 'water', required: true }, notes,
+      { key: 'category', label: '水样类别', kind: 'water', required: true },
+      { key: 'region', label: '所属地区', max: 100 },
+      { key: 'water_body', label: '所属水体或监测对象', max: 100 },
+      { key: 'location', label: '具体位置', max: 500, kind: 'textarea' },
+      { key: 'evaluation_basis', label: '评价标准或依据', max: 160, kind: 'basis' },
+      { key: 'quality_target', label: '水质目标或排放级别', max: 100, kind: 'target' }, notes,
     ],
   },
   {
@@ -43,7 +54,10 @@ export const catalogs: Catalog[] = [
       { ...name, label: '方法名称' }, { key: 'indicator_id', label: '检测指标', kind: 'indicator', required: true },
       { key: 'standard_no', label: '标准编号', max: 100, required: true },
       { key: 'version', label: '版本标识', max: 60, required: true },
-      { key: 'sample_category', label: '适用水样类别', kind: 'water' }, notes,
+      { key: 'sample_categories', label: '适用水样类别', kind: 'waters' },
+      { key: 'scope', label: '适用范围', max: 500, kind: 'textarea' },
+      { key: 'source', label: '标准来源', max: 160 },
+      { key: 'official_url', label: '官方原文链接', max: 1000 }, notes,
     ],
   },
   {
@@ -67,7 +81,7 @@ export interface ReferenceRecord {
   active: boolean
   name: string
   notes: string
-  [field: string]: string | boolean | string[]
+  [field: string]: string | boolean | string[] | number
 }
 
 export interface Profile {

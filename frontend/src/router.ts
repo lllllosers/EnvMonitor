@@ -9,6 +9,7 @@ import ProjectDetailView from './views/ProjectDetailView.vue'
 import FutureView from './views/FutureView.vue'
 import ProfileView from './views/ProfileView.vue'
 import ReferenceView from './views/ReferenceView.vue'
+import MethodDetailView from './views/MethodDetailView.vue'
 import { catalogs } from './reference'
 
 export const router = createRouter({
@@ -26,6 +27,7 @@ export const router = createRouter({
         { path: 'profile', component: ProfileView, meta: { title: '个人资料' } },
         { path: 'reference', redirect: '/reference/sites' },
         { path: 'methods', redirect: '/reference/methods' },
+        { path: 'reference/methods/:id', component: MethodDetailView, meta: { title: '方法详情' } },
         ...catalogs.map(({ key, label }) => ({
           path: 'reference/' + key, component: ReferenceView, props: { catalogKey: key }, meta: { title: label },
         })),

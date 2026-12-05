@@ -9,16 +9,24 @@ interface PreviewRow {
   code: string
   name: string
   notes: string
+  region: string
+  water_body: string
+  location: string
+  evaluation_basis: string
+  quality_target: string
   errors: string[]
 }
 
 const open = defineModel<boolean>({ required: true })
+const props = defineProps<{ headers: string[] }>()
 const emit = defineEmits<{ imported: [] }>()
 const pasted = ref('')
 const rows = ref<PreviewRow[]>([])
 const checkedText = ref('')
 const busy = ref(false)
 const error = ref('')
+const header = computed(() => props.headers.join('\t'))
+const showHeader = ref(false)
 const conflicts = computed(() => rows.value.filter((row) => row.errors.length).length)
 const canImport = computed(() => checkedText.value === pasted.value && rows.value.length > 0 && !conflicts.value)
 
@@ -28,8 +36,18 @@ watch(open, (visible) => {
     checkedText.value = ''
     rows.value = []
     error.value = ''
+    showHeader.value = false
   }
 })
+
+async function copyHeader() {
+  try {
+    await navigator.clipboard.writeText(header.value)
+    ElMessage.success('表头已复制。')
+  } catch {
+    showHeader.value = true
+  }
+}
 
 async function preview() {
   const text = pasted.value
@@ -72,7 +90,9 @@ async function importSites() {
   <el-dialog v-model="open" title="批量粘贴点位" class="reference-dialog"
     :close-on-click-modal="false" :close-on-press-escape="!busy" :show-close="!busy">
     <el-form label-position="top" @submit.prevent="preview">
-      <p class="dialog-note">从 Excel 复制最多 500 行，列顺序为水样类别、点位编号、点位名称、备注（可省略）。在 Excel 中先将带前导零的编号设为文本。</p>
+      <p class="dialog-note">最多 500 行。三列或四列格式依次为水样类别、点位编号、点位名称、备注（可省略）。扩展格式请使用表头，保留空列。Excel 中带前导零的编号请设为文本。</p>
+      <el-button class="reference-quickfill" @click="copyHeader">复制扩展表头</el-button>
+      <el-input v-if="showHeader" type="textarea" :model-value="header" readonly aria-label="扩展表头" />
       <el-form-item label="点位表格">
         <el-input v-model="pasted" type="textarea" :rows="5" :disabled="busy" maxlength="350000" />
       </el-form-item>
@@ -85,6 +105,8 @@ async function importSites() {
         <li v-for="row in rows" :key="row.line">
           <strong>第 {{ row.line }} 行</strong> · {{ row.category }} {{ row.code }} {{ row.name }}
           <p v-if="row.notes">{{ row.notes }}</p>
+          <p v-if="row.region || row.water_body || row.location">{{ [row.region, row.water_body, row.location].filter(Boolean).join(' · ') }}</p>
+          <p v-if="row.evaluation_basis || row.quality_target">{{ [row.evaluation_basis, row.quality_target].filter(Boolean).join(' · ') }}</p>
           <p v-if="row.errors.length" class="reference-error">{{ row.errors.join(' ') }}</p>
         </li>
       </ol>

@@ -1,13 +1,14 @@
 import csv
 from collections import Counter
 from io import StringIO
-from typing import Annotated, Literal
+from typing import Annotated
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
-from sqlalchemy import or_, select, tuple_
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints, TypeAdapter, ValidationError, ValidationInfo, field_validator
+from pydantic_core import PydanticCustomError
+from sqlalchemy import case, delete, func, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -16,7 +17,8 @@ from .auth import current_user, same_origin
 from .db import DbSession
 from .models import (
     BottleCombination, Department, Equipment, Indicator, MethodVersion,
-    MonitoringSite, ReferenceChange, Role, User, WaterCategory,
+    MonitoringSite, ReferenceChange, Role, SURFACE_TARGETS, User, WATER_CODES, WaterCategory,
+    bottle_indicators, user_indicators,
 )
 
 router = APIRouter(tags=["基础资料"])
@@ -27,6 +29,16 @@ Code = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max
 Short = Annotated[str, StringConstraints(strip_whitespace=True, max_length=100, pattern=r"^[^\x00]*$")]
 RequiredShort = Annotated[Short, Field(min_length=1)]
 Note = Annotated[str, StringConstraints(strip_whitespace=True, max_length=500, pattern=r"^[^\x00]*$")]
+OptionalName = Annotated[str, StringConstraints(strip_whitespace=True, max_length=160, pattern=r"^[^\x00]*$")]
+HttpAddress = TypeAdapter(HttpUrl)
+DEFAULT_METHOD_ID = uuid5(NAMESPACE_URL, "envmonitor:method:HJ535:2009")
+DEFAULT_INDICATOR_IDS = {
+    uuid5(NAMESPACE_URL, f"envmonitor:indicator:{name}") for name in (
+        "氨氮", "亚硝酸盐氮", "总氮", "化学需氧量", "高锰酸盐指数", "总磷", "六价铬",
+        "硫化物", "挥发酚", "氰化物", "微生物", "生化需氧量", "甲醛", "溶解性总固体",
+    )
+}
+METHOD_IDENTITY = ("name", "indicator_id", "standard_no", "version")
 
 DUPLICATES = {
     "uq_department_name": "该科室名称已存在。",
@@ -50,18 +62,54 @@ class NamedInput(StrictInput):
 class SiteInput(NamedInput):
     category: WaterCategory
     code: Code
+    region: Short = ""
+    water_body: Short = ""
+    location: Note = ""
+    evaluation_basis: OptionalName = ""
+    quality_target: Short = ""
+
+    @field_validator("quality_target")
+    @classmethod
+    def surface_target(cls, value: str, info: ValidationInfo) -> str:
+        if info.data.get("category") == WaterCategory.SURFACE and value and value not in SURFACE_TARGETS:
+            raise PydanticCustomError("surface_target", "地表水目标须为Ⅰ至Ⅴ类、待确认或留空。")
+        return value
 
 
-class MethodDetails(StrictInput):
-    sample_category: WaterCategory | Literal[""] = ""
+class SiteEdit(SiteInput):
+    confirm_evaluation_change: bool = False
+
+
+class MethodInput(StrictInput):
+    sample_categories: list[WaterCategory] = Field(default_factory=list, max_length=len(WaterCategory))
+    scope: Note = ""
+    source: OptionalName = ""
+    official_url: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1000)] = ""
     notes: Note = ""
-
-
-class MethodInput(MethodDetails):
     name: Name
     indicator_id: UUID
     standard_no: RequiredShort
     version: Annotated[Code, Field(max_length=60)]
+
+    @field_validator("sample_categories")
+    @classmethod
+    def distinct_categories(cls, values: list[WaterCategory]) -> list[WaterCategory]:
+        if len(set(values)) != len(values):
+            raise ValueError("适用水样类别不得重复。")
+        return [category for category in WaterCategory if category in values]
+
+    @field_validator("official_url")
+    @classmethod
+    def official_http_url(cls, value: str) -> str:
+        if value:
+            parsed = HttpAddress.validate_python(value)
+            if parsed.username is not None or parsed.password is not None:
+                raise ValueError("原文链接不能包含登录凭据。")
+        return value
+
+
+class MethodEdit(MethodInput):
+    confirm_identity_correction: bool = False
 
 
 class EquipmentInput(NamedInput):
@@ -99,6 +147,11 @@ class PreviewRow(BaseModel):
     code: str = ""
     name: str = ""
     notes: str = ""
+    region: str = ""
+    water_body: str = ""
+    location: str = ""
+    evaluation_basis: str = ""
+    quality_target: str = ""
     errors: list[str] = Field(default_factory=list)
 
 
@@ -189,6 +242,8 @@ def record_view(record) -> dict:
     result = {column.name: getattr(record, column.name) for column in record.__table__.columns}
     if isinstance(record, BottleCombination):
         result["indicator_ids"] = sorted(item.id for item in record.indicators)
+    if isinstance(record, MonitoringSite):
+        result["display_code"] = WATER_CODES[record.category] + record.code
     return result
 
 
@@ -202,8 +257,18 @@ def locked_record(db: Session, model, record_id: UUID):
 def save_record(db: Session, resource: str, model, values: dict, user: User, record_id: UUID | None = None):
     record = model() if record_id is None else locked_record(db, model, record_id)
     previous = {} if record_id is None else record_view(record)
-    if model is MethodVersion and record_id is None:
-        active_indicators(db, [values["indicator_id"]], [])
+    if model is MethodVersion:
+        confirmed = values.pop("confirm_identity_correction", False)
+        if previous and any(values[key] != previous[key] for key in METHOD_IDENTITY) and not confirmed:
+            raise HTTPException(status_code=409, detail="请确认本次是录入纠错。正式换版或实质变更请新增版本。")
+        if values["indicator_id"] != previous.get("indicator_id"):
+            active_indicators(db, [values["indicator_id"]], [])
+    if model is MonitoringSite:
+        confirmed = values.pop("confirm_evaluation_change", False)
+        if previous and record.category != values["category"] and not confirmed and (
+            record.evaluation_basis or record.quality_target
+        ) and (values["evaluation_basis"] or values["quality_target"]):
+            raise HTTPException(status_code=409, detail="水样类别已改变，请清除原评价资料或确认已按新类别核对。")
     if model is BottleCombination:
         record.indicators = active_indicators(db, values.pop("indicator_ids"), previous.get("indicator_ids", []))
     for key, value in values.items():
@@ -217,25 +282,93 @@ def save_record(db: Session, resource: str, model, values: dict, user: User, rec
     return result
 
 
+@router.get("/reference/water-categories")
+def water_options(_user: UserAccount) -> dict:
+    return {"codes": WATER_CODES, "surface_targets": SURFACE_TARGETS, "site_import_headers": list(SITE_HEADERS)}
+
+
+@router.get("/reference/equipment/categories")
+def equipment_categories(db: DbSession, _user: UserAccount) -> list[str]:
+    return list(db.scalars(select(Equipment.category).distinct().order_by(Equipment.category)))
+
+
+@router.put("/auth/profile/favorite-indicators/{indicator_id}", dependencies=write)
+def set_favorite(indicator_id: UUID, data: StatusInput, db: DbSession, user: UserAccount) -> dict:
+    db.refresh(user, with_for_update=True)
+    link = (user_indicators.c.user_id == user.id) & (user_indicators.c.indicator_id == indicator_id)
+    current = bool(db.scalar(select(select(user_indicators).where(link).exists())))
+    if data.active != current:
+        if data.active:
+            active_indicators(db, [indicator_id], [])
+            count = db.scalar(select(func.count()).select_from(user_indicators).where(user_indicators.c.user_id == user.id))
+            if count >= 200:
+                raise HTTPException(status_code=422, detail="常用指标最多选择 200 项。")
+            db.execute(insert(user_indicators).values(user_id=user.id, indicator_id=indicator_id))
+        else:
+            db.execute(delete(user_indicators).where(link))
+        audit(db, "profile", user.id, user, "favorite", {"favorite": current},
+              {"favorite": data.active, "indicator_id": indicator_id})
+        save_changes(db)
+    return {"favorite": data.active}
+
+
+def protect_deletion(db: Session, record) -> None:
+    if isinstance(record, MethodVersion) and record.id == DEFAULT_METHOD_ID:
+        raise HTTPException(status_code=409, detail="系统初始化方法保留原记录，请使用停用。")
+    references = []
+    if isinstance(record, Department):
+        references = [(User.department_id, "人员资料")]
+    if isinstance(record, Indicator):
+        if record.id in DEFAULT_INDICATOR_IDS:
+            raise HTTPException(status_code=409, detail="系统初始化指标用于默认配置，请使用停用。")
+        references = [(MethodVersion.indicator_id, "检测方法"), (bottle_indicators.c.indicator_id, "分瓶组合"),
+                      (user_indicators.c.indicator_id, "个人常用指标")]
+    used_by = [label for column, label in references if db.scalar(select(select(column).where(column == record.id).exists()))]
+    if used_by:
+        raise HTTPException(status_code=409, detail=f"仍被{'、'.join(used_by)}引用。请使用停用，或先处理相关引用。")
+
+
 def register_catalog(resource: str, model, create_input, edit_input, *search_fields: str):
     path = f"/reference/{resource}"
 
     @router.get(path, operation_id=f"list_{resource}")
-    def list_records(db: DbSession, _user: UserAccount,
+    def list_records(db: DbSession, user: UserAccount,
                      search: Annotated[str, Query(max_length=160)] = "",
-                     active: bool | None = None, category: Annotated[str, Query(max_length=100)] = "") -> list[dict]:
-        statement = select(model).order_by(model.name, model.id)
+                     active: bool | None = None, category: Annotated[str, Query(max_length=100)] = "",
+                     favorites: bool = False) -> list[dict]:
+        order = (model.category, model.code, model.id) if model is MonitoringSite else (model.name, model.id)
+        statement = select(model).order_by(*order)
         if model is BottleCombination:
             statement = statement.options(selectinload(BottleCombination.indicators))
         if search.strip():
-            statement = statement.where(or_(*[
-                getattr(model, field).icontains(search.strip(), autoescape=True) for field in ("name", *search_fields)
-            ]))
+            columns = [getattr(model, field) for field in ("name", *search_fields)]
+            if model is MonitoringSite:
+                columns.append(case(WATER_CODES, value=model.category, else_="") + model.code)
+            statement = statement.where(or_(*(column.icontains(search.strip(), autoescape=True) for column in columns)))
         if active is not None:
             statement = statement.where(model.active == active)
         if category and model in (MonitoringSite, Equipment):
             statement = statement.where(model.category == category)
+        if model is Indicator:
+            favorite = select(user_indicators.c.indicator_id).where(
+                user_indicators.c.user_id == user.id, user_indicators.c.indicator_id == Indicator.id
+            ).exists()
+            count = select(func.count()).where(MethodVersion.indicator_id == Indicator.id).scalar_subquery()
+            if favorites:
+                statement = statement.where(favorite)
+            return [{**record_view(row), "favorite": selected, "method_count": total}
+                    for row, selected, total in db.execute(statement.add_columns(favorite, count))]
         return [record_view(record) for record in db.scalars(statement)]
+
+    @router.get(path + "/{record_id}", operation_id=f"read_{resource}")
+    def read_record(record_id: UUID, db: DbSession, _user: UserAccount) -> dict:
+        record = db.get(model, record_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="该基础资料已不存在，请刷新列表。")
+        result = record_view(record)
+        if model is MethodVersion:
+            result["indicator_name"] = db.get(Indicator, record.indicator_id).name
+        return result
 
     @router.post(path, status_code=201, dependencies=write, operation_id=f"create_{resource}")
     def create_record(data: create_input, db: DbSession, user: Administrator) -> dict:
@@ -255,21 +388,45 @@ def register_catalog(resource: str, model, create_input, edit_input, *search_fie
         save_changes(db)
         return result
 
+    @router.delete(path + "/{record_id}", status_code=204, dependencies=write, operation_id=f"delete_{resource}")
+    def delete_record(record_id: UUID, db: DbSession, user: Administrator) -> None:
+        record = locked_record(db, model, record_id)
+        protect_deletion(db, record)
+        previous = record_view(record)
+        if model is BottleCombination:
+            record.indicators.clear()
+        db.delete(record)
+        audit(db, resource, record_id, user, "delete", previous, dict.fromkeys(previous))
+        try:
+            save_changes(db)
+        except IntegrityError as exc:
+            if getattr(exc.orig, "sqlstate", None) == "23503":
+                raise HTTPException(status_code=409, detail="该资料仍有引用，请使用停用并刷新列表。") from None
+            raise
+
 
 register_catalog("departments", Department, NamedInput, NamedInput)
-register_catalog("sites", MonitoringSite, SiteInput, SiteInput, "code")
+register_catalog("sites", MonitoringSite, SiteInput, SiteEdit, "code", "region")
 register_catalog("indicators", Indicator, NamedInput, NamedInput)
-register_catalog("methods", MethodVersion, MethodInput, MethodDetails, "standard_no", "version")
+register_catalog("methods", MethodVersion, MethodInput, MethodEdit, "standard_no", "version", "source")
 register_catalog("bottles", BottleCombination, BottleInput, BottleInput)
 register_catalog("equipment", Equipment, EquipmentInput, EquipmentInput, "code", "model", "category")
+
+
+SITE_HEADERS = {
+    "水样类别": "category", "点位编号": "code", "点位名称": "name", "备注": "notes",
+    "所属地区": "region", "所属水体或监测对象": "water_body", "具体位置": "location",
+    "评价标准或依据": "evaluation_basis", "水质目标或排放级别": "quality_target",
+}
+SITE_FIELD_LABELS = {field: label for label, field in SITE_HEADERS.items()}
+REQUIRED_SITE_HEADERS = {"水样类别", "点位编号", "点位名称"}
 
 
 def preview_sites(db: Session, pasted: str) -> list[PreviewRow]:
     reader = csv.reader(StringIO(pasted, newline=""), delimiter="\t", strict=True)
     rows: list[PreviewRow] = []
     counts: Counter = Counter()
-    fields = ("category", "code", "name", "notes")
-    labels = ("水样类别", "点位编号", "点位名称", "备注")
+    header = None
     first = True
     try:
         while True:
@@ -280,25 +437,35 @@ def preview_sites(db: Session, pasted: str) -> list[PreviewRow]:
             cells = [cell.strip() for cell in cells]
             if not any(cells):
                 continue
-            if first and tuple(cells) in (labels, labels[:3]):
+            if first and (cells[0] == "水样类别" or len(REQUIRED_SITE_HEADERS.intersection(cells)) >= 2):
                 first = False
+                if (not REQUIRED_SITE_HEADERS.issubset(cells) or len(set(cells)) != len(cells)
+                        or not set(cells).issubset(SITE_HEADERS)):
+                    raise HTTPException(status_code=422, detail="表头须含水样类别、点位编号和点位名称。请用扩展表头模板核对列名，避免重复列。")
+                header = tuple(SITE_HEADERS[cell] for cell in cells)
                 continue
             first = False
             if len(rows) == 500:
                 raise HTTPException(status_code=422, detail="每次最多粘贴 500 行点位。")
+            fields = header or ("category", "code", "name", "notes")
             row = PreviewRow(line=line, **dict(zip(fields, cells)))
             rows.append(row)
-            if len(cells) not in (3, 4):
-                row.errors.append("应为 3 或 4 列，请从表格复制，或用制表符分隔。")
+            if (header and len(cells) != len(header)) or (not header and len(cells) not in (3, 4)):
+                row.errors.append("列数须与表头一致，空列也请保留。" if header else
+                                  "应为 3 或 4 列。扩展格式请使用表头模板。")
                 continue
             try:
-                SiteInput.model_validate(row.model_dump(include=set(fields)))
+                SiteInput.model_validate(row.model_dump(exclude={"line", "errors"}))
             except ValidationError as exc:
-                for field in dict.fromkeys(error["loc"][0] for error in exc.errors()):
-                    index = fields.index(field)
-                    row.errors.append("水样类别须为地表水或地下水。" if index == 0 else
-                                      f"{labels[index]}为空、过长或含无效字符。")
-            if row.category in (WaterCategory.SURFACE, WaterCategory.GROUND) and row.code and len(row.code) <= 64 and "\0" not in row.code:
+                for error in exc.errors():
+                    field = error["loc"][0]
+                    if field == "category":
+                        row.errors.append("水样类别须为" + "、".join(WATER_CODES) + "。")
+                    elif error["type"] == "surface_target":
+                        row.errors.append(error["msg"])
+                    else:
+                        row.errors.append(f"{SITE_FIELD_LABELS[field]}为空、过长或含无效字符。")
+            if row.category in WATER_CODES and row.code and len(row.code) <= 64 and "\0" not in row.code:
                 counts[row.category, row.code] += 1
     except csv.Error:
         raise HTTPException(status_code=422, detail=f"第 {reader.line_num} 行的表格引号格式无效。") from None

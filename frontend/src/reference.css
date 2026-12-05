@@ -6,14 +6,40 @@
 .reference-actions .el-button { margin: 0; }
 .reference-filters { flex-wrap: wrap; border-bottom: 1px solid var(--line); }
 .reference-filters > .el-input { width: min(100%, 320px); }
-.reference-filters > .equipment-category-filter { width: min(100%, 190px); }
 .reference-filters > .el-select { width: 140px; max-width: 100%; }
 .reference-records { margin: 0; padding: 0; list-style: none; }
 .reference-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 15px 19px; }
 .reference-row + .reference-row { border-top: 1px solid var(--line); }
 .reference-row-content { min-width: 0; overflow-wrap: anywhere; }
 .reference-row-title { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.reference-row > .reference-actions { flex-shrink: 0; }
+.reference-state { padding: 2px 6px; border-radius: 4px; background: #eef2f6; color: var(--muted); font-size: .75rem; }
+.reference-state-active { background: #e7f5ef; color: #0f6c62; }
+.reference-state-favorite { background: #e8effa; color: #335e9a; }
+.reference-row-controls { display: flex; align-items: center; flex-wrap: wrap; flex-shrink: 0; }
+.reference-row-controls .el-button, .reference-table .el-button { padding-inline: 7px; }
+.reference-card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 191px), 1fr)); gap: 12px; padding: 15px; background: #f8fafb; }
+.reference-card-grid .reference-row { flex-direction: column; align-items: stretch; justify-content: space-between; gap: 8px; border: 1px solid var(--line); background: #fff; border-radius: 8px; padding: 12px; }
+.reference-card-grid h2 { font-size: 1rem; }
+.reference-card-grid .reference-actions { gap: 2px; }
+.reference-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.reference-tags .el-tag { max-width: 100%; height: auto; min-height: 24px; white-space: normal; overflow-wrap: anywhere; }
+.reference-table { border-collapse: collapse; width: 100%; text-align: left; font-size: .87rem; overflow-wrap: anywhere; }
+.reference-table th, .reference-table td { padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.reference-table th { background: #f7f9fc; color: var(--muted); }
+.reference-sort { border: 0; padding: 2px 0; color: inherit; background: transparent; cursor: pointer; font-weight: inherit; }
+.reference-table tr:last-child td { border-bottom: 0; }
+.reference-table td[data-label="操作"] { width: 235px; }
+.reference-table .reference-actions { gap: 2px; }
+.reference-code { font-variant-numeric: tabular-nums; }
+.reference-detail-link { color: var(--teal); font-weight: 650; background: transparent; border: 0; padding: 4px 0; cursor: pointer; }
+.reference-detail-link:hover, .reference-row h2 a:hover { text-decoration: underline; }
+.reference-detail-fields { margin: 8px 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 10px 16px; }
+.reference-detail-fields dt { color: var(--muted); }
+.reference-detail-fields dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.reference-correction { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; }
+.reference-correction input { accent-color: var(--teal); }
+.method-heading { margin: 18px 0; justify-content: flex-start; overflow-wrap: anywhere; }
+.method-pending { margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--line); }
 .reference-details { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 6px 0 0; font-size: .86rem; }
 .reference-details > div { display: flex; flex-wrap: wrap; gap: 5px; }
 .reference-details dt, .reference-notes { color: var(--muted); }
@@ -34,8 +60,17 @@
 @media (max-width: 720px) {
   .reference-tabs { gap: 2px 8px; margin-bottom: 14px; }
   .reference-row { display: block; padding: 13px; }
-  .reference-row > .reference-actions { margin-top: 6px; }
-  .reference-row > .reference-actions .el-button { min-height: 40px; padding-inline: 7px; }
+  .reference-row-controls { margin-top: 6px; }
+  .reference-table, .reference-table tbody { display: block; }
+  .reference-table thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+  .reference-table tr { display: grid; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+  .reference-table td { display: grid; grid-template-columns: 5em minmax(0, 1fr); align-items: center; gap: 5px; border: 0; padding: 3px 0; }
+  .reference-table td::before { content: attr(data-label); color: var(--muted); }
+  .reference-table td[data-label="操作"] { width: auto; grid-template-columns: minmax(0, 1fr); }
+  .reference-table td[data-label="操作"]::before { display: none; }
+  .reference-table .reference-detail-link { text-align: left; }
+  .reference-detail-fields { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .reference-detail-fields dd { margin-bottom: 7px; }
   .reference-form-grid { grid-template-columns: minmax(0, 1fr); }
   .reference-profile, .reference-filters, .reference-feedback { padding: 13px; }
 }

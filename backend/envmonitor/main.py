@@ -92,6 +92,8 @@ def create_app(
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request: Request, exc: RequestValidationError) -> JSONResponse:
         errors = exc.errors()
+        if any(error["type"] == "surface_target" for error in errors):
+            return JSONResponse({"detail": "地表水目标须为Ⅰ至Ⅴ类、待确认或留空。"}, status_code=422)
         blank_name = any(error["loc"] == ("body", "name") and error["type"] == "string_too_short"
                          for error in errors)
         detail = "请求参数无效，请检查输入。"

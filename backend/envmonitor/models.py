@@ -3,6 +3,7 @@ from enum import StrEnum
 from uuid import UUID, uuid4
 
 from sqlalchemy import JSON, CheckConstraint, Column, DateTime, ForeignKey, String, Table, UniqueConstraint, text
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -90,6 +91,13 @@ class ProjectChange(Base):
 class WaterCategory(StrEnum):
     SURFACE = "地表水"
     GROUND = "地下水"
+    WASTEWATER = "污水"
+
+
+WATER_CODES = {WaterCategory.SURFACE: "DB", WaterCategory.GROUND: "DX", WaterCategory.WASTEWATER: "FS"}
+SURFACE_TARGETS = ("Ⅰ类", "Ⅱ类", "Ⅲ类", "Ⅳ类", "Ⅴ类", "待确认")
+WATER_VALUES_SQL = ", ".join(f"'{category}'" for category in WaterCategory)
+SURFACE_TARGETS_SQL = ", ".join(f"'{target}'" for target in ("", *SURFACE_TARGETS))
 
 
 class CatalogRecord:
@@ -108,11 +116,18 @@ class MonitoringSite(CatalogRecord, Base):
     __tablename__ = "monitoring_sites"
     __table_args__ = (
         UniqueConstraint("category", "code", name="uq_site_category_code"),
-        CheckConstraint("category IN ('地表水', '地下水')", name="ck_site_category"),
+        CheckConstraint(f"category IN ({WATER_VALUES_SQL})", name="ck_site_category"),
+        CheckConstraint(f"category <> '地表水' OR quality_target IN ({SURFACE_TARGETS_SQL})",
+                        name="ck_site_surface_target"),
     )
 
     category: Mapped[str] = mapped_column(String(16))
     code: Mapped[str] = mapped_column(String(64))
+    region: Mapped[str] = mapped_column(String(100), server_default="")
+    water_body: Mapped[str] = mapped_column(String(100), server_default="")
+    location: Mapped[str] = mapped_column(String(500), server_default="")
+    evaluation_basis: Mapped[str] = mapped_column(String(160), server_default="")
+    quality_target: Mapped[str] = mapped_column(String(100), server_default="")
 
 
 class Indicator(CatalogRecord, Base):
@@ -124,13 +139,17 @@ class MethodVersion(CatalogRecord, Base):
     __tablename__ = "method_versions"
     __table_args__ = (
         UniqueConstraint("indicator_id", "standard_no", "version", name="uq_method_version"),
-        CheckConstraint("sample_category IN ('', '地表水', '地下水')", name="ck_method_sample_category"),
+        CheckConstraint(f"sample_categories <@ ARRAY[{WATER_VALUES_SQL}]::varchar[] "
+                        "AND array_position(sample_categories, NULL) IS NULL", name="ck_method_sample_categories"),
     )
 
     indicator_id: Mapped[UUID] = mapped_column(ForeignKey("indicators.id"))
     standard_no: Mapped[str] = mapped_column(String(100))
     version: Mapped[str] = mapped_column(String(60))
-    sample_category: Mapped[str] = mapped_column(String(16), server_default="")
+    sample_categories: Mapped[list[str]] = mapped_column(ARRAY(String(16)), server_default=text("'{}'"))
+    scope: Mapped[str] = mapped_column(String(500), server_default="")
+    source: Mapped[str] = mapped_column(String(160), server_default="")
+    official_url: Mapped[str] = mapped_column(String(1000), server_default="")
 
 
 bottle_indicators = Table(
