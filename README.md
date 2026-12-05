@@ -98,7 +98,7 @@ npm.cmd --prefix frontend run build -- --outDir ../runtime/m1c-verify/dist
 
 ## 迁移与恢复
 
-M1-C 需要迁移 `20261205_03`。现有开发库的迁移须等待对应独立审查及负责人放行。迁移之前停止 EnvMonitor Web 服务及控制台，核对目标和备份文件保存位置，并用有专用账号权限的本机终端执行。备份应保存在 Git 工作区外，命令会提示输入专用数据库密码。
+M1-C 的数据库版本为 `20261205_03`，本机开发库迁移与滚动体验状态见[项目状态](docs/PROJECT.md#m1-当前工作)。以后迁移已有资料的开发库时，先完成对应独立审查和负责人放行，再停止 EnvMonitor Web 服务及控制台，核对目标和备份位置。备份应保存在 Git 工作区外，以下备份命令会提示输入专用数据库密码。
 
 ```powershell
 $envMonitorBackupFile = Read-Host '输入工作区外的备份文件完整路径'
