@@ -8,6 +8,7 @@ import App from './App.vue'
 import { router } from './router'
 import './style.css'
 import './reference.css'
+import './tasks.css'
 
 const app = createApp(App)
 const components = {

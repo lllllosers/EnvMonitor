@@ -4,7 +4,6 @@ import {
 } from '@element-plus/icons-vue'
 
 export const futureModules = [
-  { path: '/tasks', title: '检测任务', icon: List, scope: '样品、检测指标与实验方法的任务安排' },
   { path: '/experiments', title: '实验管理', icon: Operation, scope: '实验计划、组批与原始记录' },
   { path: '/analysis', title: '数据分析', icon: DataAnalysis, scope: '实验数据计算与质量控制' },
   { path: '/reports', title: '成果报告', icon: Document, scope: '检测结果与成果导出' },
@@ -16,5 +15,6 @@ export const navigation = [
   { path: '/projects', title: '项目管理', icon: FolderOpened },
   { path: '/samples', title: '样品管理', icon: Collection },
   { path: '/reference', title: '基础资料', icon: Tickets },
+  { path: '/tasks', title: '检测任务', icon: List },
   ...futureModules,
 ]

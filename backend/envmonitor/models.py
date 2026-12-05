@@ -167,6 +167,7 @@ class MethodVersion(CatalogRecord, Base):
     __tablename__ = "method_versions"
     __table_args__ = (
         UniqueConstraint("indicator_id", "standard_no", "version", name="uq_method_version"),
+        UniqueConstraint("id", "indicator_id", name="uq_method_id_indicator"),
         CheckConstraint(f"sample_categories <@ ARRAY[{WATER_VALUES_SQL}]::varchar[] "
                         "AND array_position(sample_categories, NULL) IS NULL", name="ck_method_sample_categories"),
     )
@@ -279,3 +280,46 @@ class Sample(Base):
     updated_by: Mapped[UUID] = mapped_column(ForeignKey("app_users.id"))
 
     indicators: Mapped[list[Indicator]] = relationship(secondary=sample_indicators, order_by=Indicator.id)
+
+
+class DetectionTask(Base):
+    __tablename__ = "detection_tasks"
+    __table_args__ = (
+        UniqueConstraint("sample_id", "indicator_id", name="uq_task_sample_indicator"),
+        ForeignKeyConstraint(["method_id", "indicator_id"], ["method_versions.id", "method_versions.indicator_id"],
+                             name="fk_task_method_indicator"),
+        CheckConstraint("source IN ('planned', 'additional')", name="ck_task_source"),
+        CheckConstraint("cancelled = (cancel_reason <> '')", name="ck_task_cancel_reason"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    sample_id: Mapped[UUID] = mapped_column(ForeignKey("samples.id"))
+    indicator_id: Mapped[UUID] = mapped_column(ForeignKey("indicators.id"), index=True)
+    indicator_name: Mapped[str] = mapped_column(String(160))
+    method_id: Mapped[UUID | None] = mapped_column(index=True)
+    method_snapshot: Mapped[dict | None] = mapped_column(JSON)
+    assignee_id: Mapped[UUID | None] = mapped_column(ForeignKey("app_users.id"), index=True)
+    source: Mapped[str] = mapped_column(String(12))
+    cancelled: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
+    cancel_reason: Mapped[str] = mapped_column(String(500), server_default="")
+    notes: Mapped[str] = mapped_column(String(500), server_default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    created_by: Mapped[UUID] = mapped_column(ForeignKey("app_users.id"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_by: Mapped[UUID] = mapped_column(ForeignKey("app_users.id"))
+
+
+class TaskMethodReference(Base):
+    __tablename__ = "task_method_references"
+
+    task_id: Mapped[UUID] = mapped_column(ForeignKey("detection_tasks.id"), primary_key=True)
+    method_id: Mapped[UUID] = mapped_column(ForeignKey("method_versions.id"), primary_key=True, index=True)
+
+
+class PersonalTaskScope(Base):
+    __tablename__ = "personal_task_scopes"
+
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id"), primary_key=True)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("app_users.id"), primary_key=True)
+    confirmed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    needs_review: Mapped[bool] = mapped_column(default=False, server_default=text("false"))

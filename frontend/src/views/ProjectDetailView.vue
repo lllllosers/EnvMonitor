@@ -6,6 +6,7 @@ import { useRoute } from 'vue-router'
 import { message } from '../api'
 import ProjectFormDialog from '../components/ProjectFormDialog.vue'
 import SampleCatalog from '../components/SampleCatalog.vue'
+import TaskCatalog from '../components/TaskCatalog.vue'
 import { formatDate, getProject, periodLabel, projectStatuses, statusStyles, updateProject, updateStatus } from '../projects'
 import type { Project, ProjectInput, ProjectStatus } from '../projects'
 
@@ -23,7 +24,7 @@ const statusError = ref('')
 let countsRequest = 0
 const tabs = [
   { title: '样品', icon: Collection, description: '' },
-  { title: '检测任务', icon: List, description: '检测任务将在实验业务阶段开放。' },
+  { title: '检测任务', icon: List, description: '' },
   { title: '实验记录', icon: Operation, description: '实验记录将在实验业务阶段开放。' },
   { title: '检测结果', icon: Tickets, description: '检测结果将在实验业务阶段开放。' },
   { title: '项目资料', icon: Document, description: '项目资料管理待开发。' },
@@ -143,6 +144,9 @@ async function saveStatus() {
       <el-tabs v-model="activeTab">
         <el-tab-pane v-for="tab in tabs" :key="tab.title" :label="tab.title" :name="tab.title">
           <SampleCatalog v-if="tab.title === '样品'" :key="project.id" :project-id="project.id" @changed="refreshCounts" />
+          <template v-else-if="tab.title === '检测任务'">
+            <TaskCatalog v-if="activeTab === '检测任务'" :key="project.id" :project-id="project.id" />
+          </template>
           <div v-else class="empty-state">
             <span class="empty-icon"><el-icon :size="28"><component :is="tab.icon" /></el-icon></span>
             <h2>{{ tab.title }}</h2>

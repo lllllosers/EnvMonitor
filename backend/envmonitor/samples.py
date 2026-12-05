@@ -20,12 +20,13 @@ from sqlalchemy.orm import Session
 from .auth import ProjectUser, same_origin
 from .db import DbSession
 from .models import (
-    BottleCombination, Indicator, MonitoringSite, Project, Sample, SampleReceipt, User, WATER_CODES,
+    BottleCombination, DetectionTask, Indicator, MethodVersion, MonitoringSite, Project, Sample, SampleReceipt, User, WATER_CODES,
     WaterCategory, now,
 )
 from .projects import find_project
 from .reference import Note, OptionalName, StrictInput, active_indicators, audit, record_view
 from .sample_labels import recognize
+from .tasks import invalidate_scopes
 
 router = APIRouter(prefix="/samples", tags=["样品接收"])
 write = [Depends(same_origin)]
@@ -379,6 +380,7 @@ def receive(project_id: UUID, data: ReceiptInput, db: DbSession, actor: ProjectU
     audit(db, "sample_receipts", receipt.id, actor, "receive", {},
           {key: getattr(receipt, key) for key in ("project_id", "received_at", "receiver_id", "receiver_name",
                                                  "sender", "notes", "checklist_status")})
+    invalidate_scopes(db, project_id)
     db.commit()
     return {"receipt_id": receipt.id, "count": len(data.samples)}
 
@@ -408,6 +410,24 @@ def edit_sample(sample_id: UUID, data: SampleEdit, db: DbSession, actor: Project
     values, indicators, _ = sample_values(db, project, data, sample)
     values["received_at"] = data.received_at
     old = {key: getattr(sample, key) for key in values}
+    changed_site = old["site_id"] != values["site_id"]
+    changed_category = old["category"] != values["category"]
+    locked_identity = (
+        any(old[key] != values[key] for key in ("original_code", "blind", "bottle_id"))
+        or (changed_site and old["site_id"] is not None)
+        or (changed_category and bool(old["category"]))
+        or {row["id"] for row in old["indicator_snapshot"]} != {row["id"] for row in values["indicator_snapshot"]}
+    )
+    if locked_identity or changed_category:
+        related = select(DetectionTask.id).where(DetectionTask.sample_id == sample.id)
+        if locked_identity and db.scalar(select(related.exists())):
+            raise HTTPException(status_code=409, detail="样品已有检测任务历史，编号、类别、点位、盲样、组合及接收拟检指标须保留。追加指标请到检测任务页；不同样品请先处理任务和原样品再重新接收。")
+        if changed_category:
+            declared = db.scalars(select(MethodVersion.sample_categories).join(
+                DetectionTask, DetectionTask.method_id == MethodVersion.id
+            ).where(DetectionTask.sample_id == sample.id, DetectionTask.cancelled.is_(False))).all()
+            if any(categories and values["category"] and values["category"] not in categories for categories in declared):
+                raise HTTPException(status_code=409, detail="补充的水样类别与已有检测任务的方法不一致，请先核对并调整所选方法。")
     for key, value in values.items():
         setattr(sample, key, value)
     sample.indicators = indicators
@@ -415,6 +435,8 @@ def edit_sample(sample_id: UUID, data: SampleEdit, db: DbSession, actor: Project
         sample.updated_by = actor.id
         sample.updated_at = now()
         audit(db, "samples", sample.id, actor, "edit", old, {**values, "reason": data.reason})
+        if old["status"] != values["status"] or changed_category or changed_site:
+            invalidate_scopes(db, project.id)
     db.commit()
     receipt = db.get(SampleReceipt, sample.receipt_id)
     return view_sample(sample, receipt, project.name, db.get(User, receipt.recorded_by).username)
@@ -422,16 +444,20 @@ def edit_sample(sample_id: UUID, data: SampleEdit, db: DbSession, actor: Project
 
 @router.patch("/{sample_id}/cancel", dependencies=write)
 def cancel_sample(sample_id: UUID, data: CancelInput, db: DbSession, actor: ProjectUser) -> dict:
-    sample = db.get(Sample, sample_id, with_for_update=True)
-    if sample is None:
-        raise HTTPException(status_code=404, detail="样品不存在。")
+    sample = find_sample(db, sample_id)
+    find_project(db, sample.project_id, lock=True)
+    db.refresh(sample, with_for_update=True)
     if sample.status == "已取消":
         raise HTTPException(status_code=409, detail="样品已取消。")
+    if db.scalar(select(select(DetectionTask.id).where(DetectionTask.sample_id == sample_id,
+                                                     DetectionTask.cancelled.is_(False)).exists())):
+        raise HTTPException(status_code=409, detail="样品仍有未取消的检测任务，请先处理关联任务再取消样品。")
     audit(db, "samples", sample.id, actor, "cancel", {"status": sample.status},
           {"status": "已取消", "cancel_reason": data.reason})
     sample.status = "已取消"
     sample.cancel_reason = data.reason
     sample.updated_by = actor.id
     sample.updated_at = now()
+    invalidate_scopes(db, sample.project_id)
     db.commit()
     return {"status": sample.status}

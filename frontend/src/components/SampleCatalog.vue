@@ -243,7 +243,8 @@ function dateLabel(value: string) {
           <dt>录入账号</dt><dd>{{ activeRow.recorder_name }}</dd>
           <dt>送样信息</dt><dd>{{ activeRow.sender || '—' }}</dd>
           <dt>分瓶组合</dt><dd>{{ activeRow.bottle_name || '—' }}</dd>
-          <dt>拟检指标</dt><dd>{{ activeRow.indicator_snapshot.map(item => item.name).join('、') || '—' }}</dd>
+          <dt>接收拟检指标</dt><dd>{{ activeRow.indicator_snapshot.map(item => item.name).join('、') || '—' }}</dd>
+          <dt>检测安排</dt><dd><RouterLink class="text-link" :to="{ path: '/tasks', query: { sample_id: activeRow.id } }">查看本瓶检测任务</RouterLink></dd>
           <dt>本次接收备注</dt><dd>{{ activeRow.receipt_notes || '—' }}</dd>
           <dt>样品备注</dt><dd>{{ activeRow.notes || '—' }}</dd>
           <dt>样品状态</dt><dd>{{ activeRow.status }}{{ activeRow.cancel_reason ? ' · ' + activeRow.cancel_reason : '' }}</dd>

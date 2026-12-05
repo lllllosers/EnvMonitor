@@ -11,6 +11,7 @@ import ProfileView from './views/ProfileView.vue'
 import ReferenceView from './views/ReferenceView.vue'
 import MethodDetailView from './views/MethodDetailView.vue'
 import SampleCatalog from './components/SampleCatalog.vue'
+import TaskCatalog from './components/TaskCatalog.vue'
 import { catalogs } from './reference'
 
 export const router = createRouter({
@@ -26,6 +27,7 @@ export const router = createRouter({
         { path: 'projects', component: ProjectsView, meta: { title: '项目管理' } },
         { path: 'projects/:id', component: ProjectDetailView, meta: { title: '项目详情' } },
         { path: 'samples', component: SampleCatalog, meta: { title: '样品管理' } },
+        { path: 'tasks', component: TaskCatalog, meta: { title: '检测任务' } },
         { path: 'profile', component: ProfileView, meta: { title: '个人资料' } },
         { path: 'reference', redirect: '/reference/sites' },
         { path: 'methods', redirect: '/reference/methods' },

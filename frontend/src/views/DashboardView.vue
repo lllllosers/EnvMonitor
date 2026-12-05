@@ -1,17 +1,20 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { Collection, Finished, FolderOpened, Operation, Plus } from '@element-plus/icons-vue'
 import ProjectTable from '../components/ProjectTable.vue'
 import { message } from '../api'
 import { overview } from '../projects'
 import type { Project } from '../projects'
+import { taskRequest, type WorkloadItem } from '../tasks'
 
 const recent = ref<Project[]>([])
 const active = ref<number | null>(null)
 const loading = ref(true)
 const error = ref('')
+const workload = ref<WorkloadItem[]>()
+const workloadError = ref('')
+const taskCount = computed(() => workload.value?.reduce((sum, item) => sum + item.count, 0))
 const pending = [
-  { label: '待测任务', icon: Collection, color: 'blue' },
   { label: '实验中批次', icon: Operation, color: 'lilac' },
   { label: '待确认结果', icon: Finished, color: 'amber' },
 ]
@@ -30,7 +33,13 @@ async function load() {
   }
 }
 
-onMounted(load)
+async function loadWorkload() {
+  workloadError.value = ''
+  try { workload.value = await taskRequest<WorkloadItem[]>('/workload') }
+  catch (cause) { workloadError.value = message(cause) }
+}
+
+onMounted(() => { void load(); void loadWorkload() })
 </script>
 
 <template>
@@ -50,12 +59,35 @@ onMounted(load)
         <span class="metric-icon teal"><el-icon :size="21"><FolderOpened /></el-icon></span>
         <div><div class="metric-label">进行中项目</div><strong>{{ active ?? '—' }}</strong></div>
       </div>
+      <RouterLink class="metric task-metric-link" :to="{ path: '/tasks', query: { status: 'open' } }">
+        <span class="metric-icon blue"><el-icon :size="21"><Collection /></el-icon></span>
+        <div><div class="metric-label">我的检测任务</div><strong>{{ taskCount ?? '—' }}</strong></div>
+      </RouterLink>
       <div v-for="item in pending" :key="item.label" class="metric">
         <span class="metric-icon" :class="item.color">
           <el-icon :size="21"><component :is="item.icon" /></el-icon>
         </span>
         <div><div class="metric-label">{{ item.label }}</div><span class="metric-pending">待接入</span></div>
       </div>
+    </section>
+
+    <section class="panel" aria-labelledby="task-workload-heading">
+      <div class="panel-heading">
+        <h2 id="task-workload-heading">我的检测任务</h2>
+        <RouterLink class="text-link" :to="{ path: '/tasks', query: { status: 'open' } }">查看我的任务</RouterLink>
+      </div>
+      <p v-if="workloadError" class="panel-feedback reference-error" role="alert">{{ workloadError }}
+        <el-button text @click="loadWorkload">重试</el-button>
+      </p>
+      <p v-else-if="!workload" class="panel-feedback" role="status">正在加载任务汇总…</p>
+      <p v-else-if="!workload.length" class="panel-feedback">暂无分配给本人的检测任务。</p>
+      <ul v-else class="task-workload">
+        <li v-for="item in workload" :key="item.indicator_id">
+          <RouterLink :to="{ path: '/tasks', query: { indicator_id: item.indicator_id, status: 'open' } }">
+            {{ item.name }} <strong>{{ item.count }} 项</strong>
+          </RouterLink>
+        </li>
+      </ul>
     </section>
 
     <section class="panel" aria-labelledby="recent-heading">

@@ -16,9 +16,9 @@ from sqlalchemy.orm import Session, selectinload
 from .auth import current_user, same_origin
 from .db import DbSession
 from .models import (
-    BottleCombination, Department, Equipment, Indicator, MethodVersion,
+    BottleCombination, Department, DetectionTask, Equipment, Indicator, MethodVersion,
     MonitoringSeries, MonitoringSite, Project, ReferenceChange, Role, Sample, SURFACE_TARGETS, User,
-    WATER_CODES, WaterCategory, bottle_indicators, sample_indicators, user_indicators,
+    TaskMethodReference, WATER_CODES, WaterCategory, bottle_indicators, sample_indicators, user_indicators,
 )
 
 router = APIRouter(tags=["基础资料"])
@@ -39,6 +39,7 @@ DEFAULT_INDICATOR_IDS = {
     )
 }
 METHOD_IDENTITY = ("name", "indicator_id", "standard_no", "version")
+METHOD_BASIS = (*METHOD_IDENTITY, "sample_categories", "scope", "source", "official_url")
 
 DUPLICATES = {
     "uq_department_name": "该科室名称已存在。",
@@ -261,10 +262,15 @@ def save_record(db: Session, resource: str, model, values: dict, user: User, rec
     previous = {} if record_id is None else record_view(record)
     if model is MethodVersion:
         confirmed = values.pop("confirm_identity_correction", False)
+        if previous and any(values[key] != previous[key] for key in METHOD_BASIS) and method_referenced(db, record.id):
+            raise HTTPException(status_code=409, detail="方法版本已有检测任务历史引用，依据字段须保留。实质变更请新建版本；如需纠正任务依据，请在任务中更改所选版本并说明原因。")
         if previous and any(values[key] != previous[key] for key in METHOD_IDENTITY) and not confirmed:
             raise HTTPException(status_code=409, detail="请确认本次是录入纠错。正式换版或实质变更请新增版本。")
         if values["indicator_id"] != previous.get("indicator_id"):
             active_indicators(db, [values["indicator_id"]], [])
+    if model is Indicator and previous and values["name"] != previous["name"]:
+        if db.scalar(select(select(DetectionTask.id).where(DetectionTask.indicator_id == record.id).exists())):
+            raise HTTPException(status_code=409, detail="指标已有检测任务引用，名称须保留。不同指标请另建目录记录。")
     if model is MonitoringSite:
         confirmed = values.pop("confirm_evaluation_change", False)
         correction = values.pop("correction_reason", "")
@@ -332,7 +338,14 @@ def set_favorite(indicator_id: UUID, data: StatusInput, db: DbSession, user: Use
     return {"favorite": data.active}
 
 
+def method_referenced(db: Session, method_id: UUID) -> bool:
+    return bool(db.scalar(select(select(TaskMethodReference.task_id)
+                                 .where(TaskMethodReference.method_id == method_id).exists())))
+
+
 def protect_deletion(db: Session, record) -> None:
+    if isinstance(record, MethodVersion) and method_referenced(db, record.id):
+        raise HTTPException(status_code=409, detail="方法版本已有检测任务历史引用，请使用停用。")
     if isinstance(record, MethodVersion) and record.id == DEFAULT_METHOD_ID:
         raise HTTPException(status_code=409, detail="系统初始化方法保留原记录，请使用停用。")
     if isinstance(record, BottleCombination) and record.id in BOTTLE_TEMPLATE_IDS.values():
@@ -349,7 +362,8 @@ def protect_deletion(db: Session, record) -> None:
     if isinstance(record, Indicator):
         if record.id in DEFAULT_INDICATOR_IDS:
             raise HTTPException(status_code=409, detail="系统初始化指标用于默认配置，请使用停用。")
-        references = [(MethodVersion.indicator_id, "检测方法"), (bottle_indicators.c.indicator_id, "分瓶组合"),
+        references = [(DetectionTask.indicator_id, "检测任务"), (MethodVersion.indicator_id, "检测方法"),
+                      (bottle_indicators.c.indicator_id, "分瓶组合"),
                       (user_indicators.c.indicator_id, "个人常用指标"), (sample_indicators.c.indicator_id, "样品")]
     used_by = [label for column, label in references if db.scalar(select(select(column).where(column == record.id).exists()))]
     if used_by:

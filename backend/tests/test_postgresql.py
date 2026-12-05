@@ -24,8 +24,9 @@ from envmonitor.models import Indicator, LoginSession, ProjectChange, ReferenceC
 BASE_URL = "http://127.0.0.1"
 ORIGIN = {"Origin": BASE_URL}
 COOKIE = "envmonitor_test_session"
-M1_REVISION = "20261205_03"
+M1_REVISION = "20261205_04"
 PRE_UI03 = "20261205_01"
+PRE_M1D = "20261205_03"
 
 
 @pytest.fixture
@@ -60,6 +61,285 @@ def run_backup_tool(engine, tool, *options):
     target = ["--host", "127.0.0.1", "--port", "5432", "--username", "envmonitor_test", "--no-password"]
     result = subprocess.run([tool, *target, *options], env=env, capture_output=True, timeout=45, check=False)
     assert result.returncode == 0, f"{tool} failed with exit code {result.returncode}"
+
+
+@pytest.fixture
+def m1d(isolated_engine, tmp_path):
+    migrate(isolated_engine, "test")
+    app = create_app(tmp_path, profile="test", engine=isolated_engine)
+    actors = {}
+    with Session(isolated_engine) as db:
+        for role in (Role.ADMIN, Role.LAB, Role.LAB):
+            token = secrets.token_urlsafe(32)
+            user = User(username=f"virtual_task_{len(actors)}", role=role, password_hash="虚拟")
+            db.add(user)
+            db.flush()
+            db.add(LoginSession(token_hash=token_hash(token), user_id=user.id, expires_at=now() + timedelta(hours=1)))
+            actors[str(user.id)] = token
+        db.commit()
+    clients = []
+    for user_id, token in actors.items():
+        client = TestClient(app, base_url=BASE_URL)
+        client.cookies.set(COOKIE, token)
+        clients.append((user_id, client))
+    try:
+        yield clients
+    finally:
+        for _, client in clients:
+            client.close()
+
+
+def task_call(client, method, path, body=None, expected=200):
+    response = client.request(method, "/api/v1" + path, headers=ORIGIN, json=body)
+    assert response.status_code == expected, response.text
+    return response.json() if expected != 204 else None
+
+
+def receive_task_bottles(client, project, *rows):
+    path = f"/samples/projects/{project}"
+    previews = task_call(client, "POST", path + "/preview", {"samples": rows})
+    assert all(not row["error"] for row in previews)
+    receipt = task_call(client, "POST", path + "/receipts", {
+        "samples": rows, "request_id": str(uuid4()), "confirm_duplicates": True,
+        "preview_tokens": [row["preview_token"] for row in previews],
+    }, 201)
+    return [row for row in task_call(client, "GET", f"/samples?project_id={project}")["rows"]
+            if row["receipt_id"] == receipt["receipt_id"]]
+
+
+def task_catalog_entries(client):
+    inputs = ({"name": "虚拟定向指标甲", "notes": ""}, {"name": "虚拟定向指标乙", "notes": ""})
+    indicator, second = [task_call(client, "POST", "/reference/indicators", body, 201) for body in inputs]
+    method_data = {
+        "name": "虚拟检测方法", "indicator_id": indicator["id"], "standard_no": "虚拟任务方法",
+        "version": "1", "sample_categories": ["地表水", "地下水"], "scope": "虚拟适用范围",
+    }
+    method = task_call(client, "POST", "/reference/methods", method_data, 201)
+    return indicator["id"], second["id"], method["id"], method_data
+
+
+def test_task_generation_is_atomic_idempotent_and_uses_physical_bottles(m1d, isolated_engine):
+    (admin_id, client), _lab, _other = m1d
+    indicator, second, method, _ = task_catalog_entries(client)
+    project = task_call(client, "POST", "/projects", {"name": "虚拟并发任务项目"}, 201)["id"]
+    bottle_rows = receive_task_bottles(client, project, *[
+        {"original_code": "虚拟同编号", "category": "地表水", "reviewed": True, "indicator_ids": [indicator, second]}
+    ] * 2)
+    assert len({row["id"] for row in bottle_rows}) == 2
+    path = f"/tasks/projects/{project}"
+    assert task_call(client, "GET", path + "/summary")["pending_planned"] == 4
+    good = [
+        {"sample_id": row["id"], "indicator_id": item, "source": "planned", "assignee_id": admin_id,
+         "method_id": method if item == indicator else None}
+        for row in bottle_rows for item in (indicator, second)
+    ]
+    invalid = [*good[:-1], {**good[-1], "method_id": method}]
+    preview = task_call(client, "POST", path + "/preview", {"entries": invalid})
+    assert [row["state"] for row in preview] == ["new"] * 3 + ["invalid"]
+    task_call(client, "POST", path + "/generate", {"entries": invalid}, 422)
+    task_call(client, "POST", path + "/generate", {"entries": good + good[:1]}, 422)
+    with isolated_engine.connect() as db:
+        assert db.scalar(text("SELECT count(*) FROM detection_tasks")) == 0
+        assert db.scalar(text("SELECT count(*) FROM reference_changes WHERE resource = 'detection_tasks'")) == 0
+
+    with ThreadPoolExecutor(2) as executor:
+        futures = [executor.submit(task_call, client, "POST", path + "/generate", {"entries": good}) for _ in range(2)]
+        assert sorted(future.result(timeout=10)["created"] for future in futures) == [0, 4]
+    summary = task_call(client, "GET", path + "/summary")
+    assert (summary["received"], summary["tasks"], summary["indicator_kinds"], summary["mine"], summary["pending_planned"]) == (2, 4, 2, 4, 0)
+    assert summary["states"]["待实验"] == summary["states"]["待确定方法"] == 2
+    workload = task_call(client, "GET", "/tasks/workload")
+    assert {item["indicator_id"]: item["count"] for item in workload} == {indicator: 2, second: 2}
+    results = task_call(client, "GET", f"/tasks?view=mine&status=待实验&project_id={project}&indicator_id={indicator}")
+    assert results["total"] == 2
+    first = results["rows"][0]
+    task_call(client, "PATCH", f"/tasks/{first['id']}/cancel", {"reason": "虚拟误建"})
+    preview = task_call(client, "POST", path + "/preview", {"entries": good})
+    assert sorted(row["state"] for row in preview) == ["cancelled", "existing", "existing", "existing"]
+    retry = task_call(client, "POST", path + "/generate", {"entries": [{**row, "method_id": None, "assignee_id": None} for row in good]})
+    assert retry == {"created": 0, "skipped": 4}
+    cancelled = task_call(client, "GET", "/tasks?status=已取消")["rows"][0]
+    assert cancelled["id"] == first["id"] and cancelled["method_id"] == method and cancelled["assignee_id"] == admin_id
+    assert task_call(client, "GET", f"/tasks?sample_id={first['sample_id']}")["total"] == 2
+    task_call(client, "PATCH", f"/tasks/{first['id']}/restore", {"reason": "虚拟任务恢复"})
+    assert task_call(client, "GET", "/tasks?status=待实验")["total"] == 2
+    task_call(client, "PATCH", f"/reference/methods/{method}/status", {"active": False})
+    assert task_call(client, "GET", "/tasks?status=待核对")["total"] == 2
+    task_call(client, "PATCH", f"/tasks/{first['id']}/cancel", {"reason": "虚拟暂停安排"})
+    task_call(client, "PATCH", f"/tasks/{first['id']}/restore", {"reason": "原方法停用"}, 422)
+    task_call(client, "PATCH", f"/tasks/{first['id']}/restore", {"reason": "待定新方法", "method_id": None})
+    history = task_call(client, "GET", f"/tasks/{first['id']}/history")
+    assert history[0]["changes"]["method_snapshot"]["from"]["id"] == method
+
+
+def test_task_permissions_personal_scope_append_and_supplement(m1d):
+    (_admin_id, admin), (lab_id, lab), (other_id, other) = m1d
+    indicator, second, method, _ = task_catalog_entries(admin)
+    series = task_call(admin, "POST", "/reference/series", {"name": "虚拟分配系列"}, 201)["id"]
+    project = task_call(lab, "POST", "/projects", {"name": "虚拟个人范围项目", "series_id": series, "business_year": 2026}, 201)["id"]
+    first, = receive_task_bottles(lab, project, {"original_code": "虚拟甲", "indicator_ids": [indicator]})
+    path = f"/tasks/projects/{project}"
+    entry = {"sample_id": first["id"], "indicator_id": indicator, "source": "planned"}
+    task_call(lab, "POST", path + "/generate", {"entries": [{**entry, "assignee_id": other_id}]}, 403)
+    assert task_call(lab, "POST", path + "/generate", {"entries": [entry]})["created"] == 1
+    task = task_call(lab, "GET", "/tasks?view=unassigned")["rows"][0]
+    task_call(lab, "PATCH", f"/tasks/{task['id']}/cancel", {"reason": "虚拟未认领取消"}, 403)
+    adjustment = {"ids": [task["id"]], "reason": "虚拟调整"}
+    task_call(lab, "PATCH", "/tasks/adjust", {**adjustment, "method_id": method}, 403)
+    assert task_call(lab, "PATCH", "/tasks/adjust", {**adjustment, "assignee_id": lab_id, "method_id": method})["updated"] == 1
+    task_call(other, "PATCH", "/tasks/adjust", {**adjustment, "assignee_id": other_id}, 403)
+    assert task_call(other, "GET", "/tasks")["total"] == 0
+    lab_list = task_call(lab, "GET", f"/tasks?series_id={series}&business_year=2026&category=unknown&code=虚拟&method_id={method}&status=待核对")
+    assert lab_list["total"] == 1 and lab_list["rows"][0]["sample_status"] == "待核对"
+    correction = {"original_code": "虚拟甲", "indicator_ids": [indicator], "reviewed": True, "reason": "虚拟类别确认"}
+    task_call(lab, "PUT", f"/samples/{first['id']}", {**correction, "category": "污水"}, 409)
+    task_call(lab, "PUT", f"/samples/{first['id']}", {**correction, "category": "地表水"})
+    assert task_call(lab, "GET", "/tasks?status=待实验")["total"] == 1
+    scope = task_call(lab, "PUT", path + "/scope")
+    assert scope["confirmed_at"] and not scope["needs_review"]
+    new, = receive_task_bottles(lab, project, {"original_code": "虚拟补送", "blind": True})
+    after_receipt = task_call(lab, "GET", path + "/summary")
+    assert after_receipt["received"] == 2 and after_receipt["mine"] == 1 and after_receipt["scope"]["needs_review"]
+    task_call(lab, "PUT", path + "/scope")
+    extra = {"sample_id": new["id"], "indicator_id": second, "source": "additional", "assignee_id": lab_id}
+    task_call(lab, "POST", path + "/generate", {"entries": [extra]}, 422)
+    assert task_call(lab, "POST", path + "/generate", {"entries": [{**extra, "reason": "虚拟补送委托追加"}]})["created"] == 1
+    summary = task_call(lab, "GET", path + "/summary")
+    assert summary["mine"] == 2 and summary["scope"]["needs_review"]
+    assert task_call(lab, "GET", f"/samples/{new['id']}")["indicator_snapshot"] == []
+    append = {"sample_id": first["id"], "indicator_id": second, "source": "additional", "reason": "虚拟追加"}
+    task_call(admin, "POST", path + "/generate", {"entries": [append]})
+    task_call(lab, "PUT", path + "/scope")
+    task_call(other, "PUT", path + "/scope")
+    task_call(admin, "PATCH", "/tasks/adjust", {**adjustment, "assignee_id": other_id})
+    assert task_call(lab, "GET", path + "/summary")["scope"]["needs_review"]
+    assert task_call(other, "GET", path + "/summary")["scope"]["needs_review"]
+    assert task_call(other, "GET", path + "/summary")["mine"] == 1
+    assert task_call(admin, "GET", f"/projects/{project}")["status"] == "进行中"
+
+
+def test_task_history_catalog_guards_and_sample_protection(m1d, isolated_engine):
+    (admin_id, admin), _lab, _other = m1d
+    indicator, second, method, method_data = task_catalog_entries(admin)
+    next_method = task_call(admin, "POST", "/reference/methods", {
+        **method_data, "version": "2", "sample_categories": [], "scope": "",
+    }, 201)["id"]
+    project = task_call(admin, "POST", "/projects", {"name": "虚拟历史保护项目"}, 201)["id"]
+    first, = receive_task_bottles(admin, project, {
+        "original_code": "虚拟历史样品", "category": "污水", "reviewed": True, "indicator_ids": [indicator],
+    })
+    path = f"/tasks/projects/{project}"
+    plan = {"sample_id": first["id"], "indicator_id": indicator, "source": "planned", "assignee_id": admin_id}
+    task_call(admin, "POST", path + "/generate", {"entries": [{**plan, "method_id": method}]}, 422)
+    preview = task_call(admin, "POST", path + "/preview", {"entries": [{**plan, "method_id": next_method}]})
+    assert preview[0]["warnings"] == ["方法适用性待核对"]
+    task_call(admin, "PATCH", f"/reference/methods/{next_method}/status", {"active": False})
+    task_call(admin, "POST", path + "/generate", {"entries": [{**plan, "method_id": next_method}]}, 422)
+    task_call(admin, "PATCH", f"/reference/methods/{next_method}/status", {"active": True})
+    task_call(admin, "PATCH", f"/reference/indicators/{indicator}/status", {"active": False})
+    task_call(admin, "POST", path + "/generate", {"entries": [{**plan, "method_id": next_method}]}, 422)
+    task_call(admin, "PATCH", f"/reference/indicators/{indicator}/status", {"active": True})
+    task_call(admin, "POST", path + "/generate", {"entries": [{**plan, "method_id": next_method}]})
+    task = task_call(admin, "GET", "/tasks?status=待核对")["rows"][0]
+    sample_path = f"/samples/{first['id']}"
+    original = {"original_code": "虚拟历史样品", "category": "污水", "reviewed": True,
+                "indicator_ids": [indicator], "reason": "虚拟纠错"}
+    for change in ({"category": "地表水"}, {"indicator_ids": []}, {"original_code": "虚拟改号"}):
+        task_call(admin, "PUT", sample_path, {**original, **change}, 409)
+    task_call(admin, "PUT", sample_path, {**original, "notes": "保留身份的虚拟备注"})
+    task_call(admin, "PATCH", sample_path + "/cancel", {"reason": "虚拟误登记"}, 409)
+    task_call(admin, "PUT", f"/reference/indicators/{indicator}", {"name": "虚拟历史指标改名"}, 409)
+    task_call(admin, "DELETE", f"/reference/indicators/{indicator}", expected=409)
+    task_call(admin, "PUT", f"/reference/methods/{next_method}", {
+        **method_data, "version": "2", "scope": "变更历史范围", "confirm_identity_correction": True,
+    }, 409)
+    task_call(admin, "PATCH", "/tasks/adjust", {"ids": [task["id"]], "method_id": None, "reason": "虚拟重新核对依据"})
+    task_call(admin, "DELETE", f"/reference/methods/{next_method}", expected=409)
+    history = task_call(admin, "GET", f"/tasks/{task['id']}/history")
+    assert history[0]["changes"]["method_snapshot"]["from"]["version"] == "2"
+    assert history[0]["changes"]["reason"]["to"] == "虚拟重新核对依据"
+    with isolated_engine.connect() as db:
+        assert db.scalar(text("SELECT count(*) FROM task_method_references")) == 1
+    task_call(admin, "PATCH", f"/reference/methods/{next_method}/status", {"active": False})
+    task_call(admin, "PATCH", f"/tasks/{task['id']}/cancel", {"reason": "虚拟任务取消"})
+    task_call(admin, "PATCH", sample_path + "/cancel", {"reason": "虚拟样品取消"})
+    task_call(admin, "PATCH", f"/tasks/{task['id']}/restore", {"reason": "虚拟恢复"}, 409)
+    task_call(admin, "POST", path + "/generate", {"entries": [{
+        **plan, "indicator_id": second, "source": "additional", "reason": "虚拟追加",
+    }]}, 409)
+
+
+def test_m1d_upgrade_rollback_and_backup_restore(isolated_engine, tmp_path):
+    user, project, receipt, sample = (str(uuid4()) for _ in range(4))
+    with isolated_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.upgrade(config, PRE_M1D)
+        schema = connection.scalar(text("SELECT current_schema()"))
+        connection.execute(text("""
+            INSERT INTO app_users (id,username,password_hash,role) VALUES (:user,'virtual_m1d','虚拟摘要','admin')
+        """), {"user": user})
+        connection.execute(text("""
+            INSERT INTO projects (id,name,created_at,updated_at,created_by,updated_by,business_year)
+            VALUES (:project,'虚拟迁移项目',now(),now(),:user,:user,2026)
+        """), {"user": user, "project": project})
+        connection.execute(text("""
+            INSERT INTO sample_receipts (id,project_id,received_at,receiver_id,receiver_name,recorded_by,
+                                         checklist_status,request_digest,created_at)
+            VALUES (:receipt,:project,now(),:user,'虚拟人员',:user,'未收到','虚拟摘要',now())
+        """), {"receipt": receipt, "project": project, "user": user})
+        connection.execute(text("""
+            INSERT INTO samples (id,project_id,receipt_id,original_code,category,recognition,blind,bottle_name,
+                                 indicator_snapshot,status,notes,created_at,updated_at,updated_by)
+            VALUES (:sample,:project,:receipt,'虚拟原始编号','地表水','{}',false,'','[]','待核对','虚拟备注',now(),now(),:user)
+        """), {"sample": sample, "project": project, "receipt": receipt, "user": user})
+        connection.execute(text("INSERT INTO sample_indicators SELECT :sample,id FROM indicators LIMIT 1"), {"sample": sample})
+        connection.execute(text("""
+            INSERT INTO reference_changes (id,resource,record_id,actor_id,changed_at,action,changes)
+            VALUES (:id,'samples',:sample,:user,now(),'receive','{}')
+        """), {"id": uuid4(), "sample": sample, "user": user})
+        tables = connection.scalars(text("""
+            SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename <> 'alembic_version'
+        """)).all()
+
+    def snapshot(connection):
+        return {name: connection.exec_driver_sql(
+            f"SELECT to_jsonb({name})::text FROM {name} ORDER BY 1").scalars().all() for name in tables}
+
+    with isolated_engine.connect() as connection:
+        before = snapshot(connection)
+    archive = tmp_path / "m1d-before-virtual.dump"
+    run_backup_tool(isolated_engine, "pg_dump", "--format=custom", "--schema", schema,
+                    "--file", str(archive), "envmonitor_test")
+    try:
+        with isolated_engine.begin() as connection:
+            connection.execute(text("CREATE TABLE task_method_references (placeholder integer)"))
+        with pytest.raises(ProgrammingError):
+            migrate(isolated_engine, "test")
+        with isolated_engine.begin() as connection:
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == PRE_M1D
+            assert connection.scalar(text("SELECT to_regclass('detection_tasks')")) is None
+            assert snapshot(connection) == before
+            connection.execute(text("DROP TABLE task_method_references"))
+        migrate(isolated_engine, "test")
+        migrate(isolated_engine, "test")
+        with isolated_engine.begin() as connection:
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == M1_REVISION
+            assert connection.scalar(text("SELECT count(*) FROM detection_tasks")) == 0
+            assert snapshot(connection) == before
+            assert schema.startswith("pytest_") and len(schema) == 39
+            connection.execute(DropSchema(schema, cascade=True))
+        run_backup_tool(isolated_engine, "pg_restore", "--single-transaction", "--exit-on-error",
+                        "--dbname", "envmonitor_test", str(archive))
+        with isolated_engine.connect() as connection:
+            assert snapshot(connection) == before
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == PRE_M1D
+        migrate(isolated_engine, "test")
+        with isolated_engine.connect() as connection:
+            assert snapshot(connection) == before
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == M1_REVISION
+    finally:
+        archive.unlink(missing_ok=True)
 
 
 def test_migration_rolls_back_and_can_be_retried(isolated_engine):
@@ -748,7 +1028,7 @@ def test_business_guard_blocks_invalid_database_before_ordinary_writes(isolated_
     migrate(isolated_engine, "test")
     wrong_profile = TestClient(create_app(tmp_path, profile="dev", engine=isolated_engine), base_url=BASE_URL)
     blocked("wrong_target", wrong_profile)
-    for version in ("20261204_01", PRE_UI03, "20261205_02", "20990101_99"):
+    for version in ("20261204_01", PRE_UI03, "20261205_02", "20261205_03", "20990101_99"):
         with isolated_engine.begin() as connection:
             connection.execute(text("UPDATE alembic_version SET version_num = :version"), {"version": version})
         blocked("version_mismatch")

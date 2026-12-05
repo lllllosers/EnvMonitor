@@ -1,0 +1,40 @@
+.task-catalog { min-width: 0; display: grid; gap: 12px; }
+.task-global { padding: clamp(12px, 2vw, 24px); }
+.task-row-heading, .task-scope { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.task-row-heading h1, .task-row-heading h2, .task-catalog p, .task-scope p { margin: 0; }
+.task-scope { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: #f2faf8; }
+.task-scope p { margin-top: 4px; }
+.task-scope small, .task-table small, .task-plan-rows small { color: var(--muted); }
+.task-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr)); gap: 7px; margin: 0; }
+.task-metrics div { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+.task-metrics dt { font-size: .83rem; color: var(--muted); }
+.task-metrics dd { margin: 3px 0 0; font-weight: 650; font-variant-numeric: tabular-nums; }
+.task-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 8px; align-items: end; }
+.task-fields label, .task-fieldset > label { min-width: 0; display: grid; gap: 3px; }
+.task-fields .task-check, .task-check { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.task-fields .el-select { width: 100%; min-width: 0; }
+.task-table small { display: block; margin-top: 2px; }
+.task-state-list { display: flex; flex-wrap: wrap; gap: 3px; }
+.task-table .reference-state { white-space: nowrap; }
+.task-table td { overflow-wrap: anywhere; }
+.task-list-toolbar { justify-content: flex-start; }
+.task-plan-dialog.el-dialog { width: min(900px, calc(100vw - 24px)); margin-top: min(6vh, 46px); }
+.task-plan-dialog .el-dialog__body { padding-top: 6px; }
+.task-fieldset { margin: 0; padding: 0; border: 0; min-width: 0; display: grid; gap: 10px; }
+.task-fieldset p, .task-plan-rows p { margin: 0; }
+.task-plan-rows { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; max-height: min(44vh, 480px); overflow-y: auto; }
+.task-plan-rows li { display: grid; gap: 4px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; overflow-wrap: anywhere; }
+.task-plan-additions { padding-top: 8px; border-top: 1px solid var(--line); }
+.task-audit-heading { font-size: .95rem; margin: 16px 0 6px; }
+.task-metric-link { text-decoration: none; color: inherit; }
+.task-metric-link:hover { border-color: var(--teal); }
+.task-workload { padding: 0 16px 12px; margin: 0; list-style: none; display: flex; flex-wrap: wrap; gap: 8px; }
+.task-workload a { display: block; padding: 6px 9px; color: var(--slate); border-radius: 6px; border: 1px solid var(--line); text-decoration: none; }
+.task-workload a:hover { border-color: var(--teal); }
+.task-workload strong { color: var(--teal); white-space: nowrap; }
+@media (max-width: 480px) {
+  .task-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .task-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .task-plan-dialog.el-dialog { padding: 12px; }
+  .task-plan-rows { max-height: 42vh; }
+}
