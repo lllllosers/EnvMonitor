@@ -6,7 +6,6 @@ from tempfile import NamedTemporaryFile
 from warnings import catch_warnings, simplefilter
 
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
 
 
 def hidden_input(prompt: str) -> str:
@@ -41,7 +40,7 @@ def configure(profile):
 
 def update_admin(engine, profile, *, reset: bool):
     from .auth import MIN_PASSWORD_LENGTH, initialize_admin, reset_admin_password, validate_new_password
-    from .db import check_database
+    from .db import business_session, check_database
 
     check_database(engine, profile, require_migration=True)
     username = input("管理员用户名：").strip()
@@ -51,7 +50,7 @@ def update_admin(engine, profile, *, reset: bool):
     validate_new_password(password)
     if password != hidden_input("再次输入新密码："):
         raise ValueError("两次输入的密码不一致。")
-    with Session(engine) as db:
+    with business_session(engine, profile) as db:
         operation = reset_admin_password if reset else initialize_admin
         operation(db, username, password)
     if reset:

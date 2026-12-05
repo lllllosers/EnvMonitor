@@ -7,6 +7,9 @@ import DashboardView from './views/DashboardView.vue'
 import ProjectsView from './views/ProjectsView.vue'
 import ProjectDetailView from './views/ProjectDetailView.vue'
 import FutureView from './views/FutureView.vue'
+import ProfileView from './views/ProfileView.vue'
+import ReferenceView from './views/ReferenceView.vue'
+import { catalogs } from './reference'
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -20,6 +23,12 @@ export const router = createRouter({
         { path: '', component: DashboardView, meta: { title: '工作台' } },
         { path: 'projects', component: ProjectsView, meta: { title: '项目管理' } },
         { path: 'projects/:id', component: ProjectDetailView, meta: { title: '项目详情' } },
+        { path: 'profile', component: ProfileView, meta: { title: '个人资料' } },
+        { path: 'reference', redirect: '/reference/sites' },
+        { path: 'methods', redirect: '/reference/methods' },
+        ...catalogs.map(({ key, label }) => ({
+          path: 'reference/' + key, component: ReferenceView, props: { catalogKey: key }, meta: { title: label },
+        })),
         ...futureModules.map(({ path, title, scope, icon }) => ({
           path: path.slice(1),
           component: FutureView,

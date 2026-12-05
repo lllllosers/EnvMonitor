@@ -1,6 +1,6 @@
 # EnvMonitor · 环境监测实验管理系统
 
-本机实验工作台。当前提供账号登录、工作台与基础项目管理，阶段状态见 [项目路线](docs/PROJECT.md)。
+本机实验工作台。当前提供账号登录、基础项目管理、个人资料和公共基础资料，阶段状态见 [项目路线](docs/PROJECT.md)。
 
 ## 首次配置
 
@@ -24,6 +24,8 @@ REVOKE CONNECT ON DATABASE envmonitor_dev, envmonitor_test FROM PUBLIC;
 ```
 
 执行 `psql -X -h 127.0.0.1 -U envmonitor_test -d envmonitor_test -W -c "SELECT current_database(), current_user;"` 验证测试连接，开发连接同理。
+
+下列迁移命令用于首次配置的空库。已有开发库的 M1-B 升级步骤见 [迁移与恢复](#迁移与恢复)。
 
 ```powershell
 .\scripts\envmonitor.ps1 ConfigureDb -Database Dev
@@ -62,9 +64,38 @@ REVOKE CONNECT ON DATABASE envmonitor_dev, envmonitor_test FROM PUBLIC;
 
 若本机会话限制脚本执行，可使用 `powershell -ExecutionPolicy Bypass -File .\scripts\envmonitor.ps1 Dev`，对其他操作替换末尾命令即可。
 
+## 个人资料和基础资料
+
+从右上角用户菜单进入「个人资料」。可填写姓名、人员编号、所属科室及岗位，并选用常用指标。「加入常用五项」在已有选择上补充启用的推荐项。
+
+从主导航进入「基础资料」，查看监测点位、科室、指标、检测方法、分瓶组合和设备。管理员可以新增、修改和启停资料，停用后仍能查询。点位支持从 Excel 复制水样类别、点位编号、点位名称、备注四列，备注可省略。Excel 中先将点位编号设为文本，预览通过后确认导入。既有点位或同一批中的冲突应修正后重新预览。
+
+指标和 HJ 535—2009 随迁移初始化。分瓶组合从页面按需应用模板。方法新版用「新增版本」登记。设备页面可填入 V1850 通用型号，实际编号由管理员按设备录入。
+
+## 迁移与恢复
+
+M1-B 使用迁移 `20261205_01`。R04 独立审查及负责人放行后，可以按以下步骤体验既有开发库。迁移之前停止 EnvMonitor Web 服务及控制台，核对目标和备份文件保存位置，并用有专用账号权限的本机终端执行。备份应保存在 Git 工作区外，命令会提示输入专用数据库密码。
+
+```powershell
+$envMonitorBackupFile = Read-Host '输入工作区外的备份文件完整路径'
+pg_dump -h 127.0.0.1 -p 5432 -U envmonitor_dev -W -Fc -f $envMonitorBackupFile envmonitor_dev
+pg_restore -l $envMonitorBackupFile
+.\scripts\envmonitor.ps1 Migrate -Database Dev
+.\scripts\envmonitor.ps1 Build
+.\scripts\envmonitor.ps1 Serve -Database Dev
+```
+
+确认每个命令成功后再继续。若事务内的迁移失败，先核对数据库健康状态及迁移记录，解决问题后重试。若需要回到迁移前数据，由负责人准备经授权的空白恢复目标及专用账号。以下命令用于恢复演练，成功后核对版本、用户、项目及审计。实际切换由负责人另行放行，应用源码应与恢复的数据库版本匹配，目标仍须满足专用库及账号检查。
+
+```powershell
+$envMonitorRestoreDb = Read-Host '输入获授权的空白恢复数据库名称'
+$envMonitorRestoreRole = Read-Host '输入该库的专用恢复账号'
+pg_restore -h 127.0.0.1 -p 5432 -U $envMonitorRestoreRole -W --single-transaction --exit-on-error --no-owner --no-privileges -d $envMonitorRestoreDb $envMonitorBackupFile
+```
+
 ## 检查与项目资料
 
-`Check` 执行后端基础测试和前端类型检查，`Check -Integration` 额外在 `envmonitor_test` 中创建临时测试 schema，验证初始迁移、失败恢复、登录和项目事务，结束后清理测试 schema。`Build` 在 `frontend/dist/` 生成可覆盖的开发验证产物。
+`Check` 执行后端基础测试和前端类型检查。`Check -Integration` 额外在 `envmonitor_test` 的临时 schema 中验证迁移、账号、项目、基础资料及业务访问保护，使用 PATH 中 PostgreSQL 17 的 `pg_dump` 和 `pg_restore` 验证迁移前虚拟数据的备份及恢复，结束后清理隔离 schema。`Build` 在 `frontend/dist/` 生成可覆盖的开发验证产物。
 
 - [AGENTS.md](AGENTS.md) 工程规范、授权和验证约束
 - [项目状态与路线](docs/PROJECT.md) 阶段、评审及验收状态

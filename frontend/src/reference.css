@@ -1,0 +1,41 @@
+.reference-tabs { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-bottom: 22px; border-bottom: 1px solid var(--line); }
+.reference-tabs a { padding: 9px 6px; border-bottom: 2px solid transparent; color: var(--slate); font-size: .9rem; }
+.reference-tabs .router-link-active { border-color: var(--teal); color: var(--deep); font-weight: 650; }
+.reference-heading { margin-bottom: 18px; }
+.reference-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.reference-actions .el-button { margin: 0; }
+.reference-filters { flex-wrap: wrap; border-bottom: 1px solid var(--line); }
+.reference-filters > .el-input { width: min(100%, 320px); }
+.reference-filters > .equipment-category-filter { width: min(100%, 190px); }
+.reference-filters > .el-select { width: 140px; max-width: 100%; }
+.reference-records { margin: 0; padding: 0; list-style: none; }
+.reference-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 15px 19px; }
+.reference-row + .reference-row { border-top: 1px solid var(--line); }
+.reference-row-content { min-width: 0; overflow-wrap: anywhere; }
+.reference-row-title { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.reference-row > .reference-actions { flex-shrink: 0; }
+.reference-details { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 6px 0 0; font-size: .86rem; }
+.reference-details > div { display: flex; flex-wrap: wrap; gap: 5px; }
+.reference-details dt, .reference-notes { color: var(--muted); }
+.reference-details dd { margin: 0; }
+.reference-notes { white-space: pre-wrap; margin-top: 6px; font-size: .86rem; }
+.reference-profile { max-width: 800px; padding: 20px; }
+.reference-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 16px; }
+.reference-full-field { grid-column: 1 / -1; }
+.reference-dialog.el-dialog { width: min(620px, calc(100vw - 24px)); margin-top: min(10vh, 64px); }
+.reference-dialog .el-dialog__title { overflow-wrap: anywhere; }
+.reference-quickfill { margin-bottom: 14px; }
+.reference-feedback { padding: 14px 19px; }
+.reference-profile .reference-error, .reference-dialog .reference-error { margin-top: 8px; }
+.reference-error { color: #a82c30; }
+.import-preview { max-height: 38vh; overflow: auto; margin-top: 14px; overflow-wrap: anywhere; }
+.import-preview ol { padding-left: 0; list-style: none; }
+.import-preview li { padding: 7px 0; border-top: 1px solid var(--line); }
+@media (max-width: 720px) {
+  .reference-tabs { gap: 2px 8px; margin-bottom: 14px; }
+  .reference-row { display: block; padding: 13px; }
+  .reference-row > .reference-actions { margin-top: 6px; }
+  .reference-row > .reference-actions .el-button { min-height: 40px; padding-inline: 7px; }
+  .reference-form-grid { grid-template-columns: minmax(0, 1fr); }
+  .reference-profile, .reference-filters, .reference-feedback { padding: 13px; }
+}

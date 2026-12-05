@@ -1,8 +1,11 @@
+import os
 import secrets
+import subprocess
 from datetime import timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from alembic import command
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.exc import IntegrityError, ProgrammingError
@@ -13,12 +16,13 @@ from envmonitor.auth import hasher, initialize_admin, token_hash
 from envmonitor.cli import update_admin
 from envmonitor.db import DatabaseSetupError, check_database, database_engine
 from envmonitor.main import create_app
-from envmonitor.migrate import migrate
-from envmonitor.models import LoginSession, ProjectChange, Role, User, now
+from envmonitor.migrate import migrate, migration_config
+from envmonitor.models import LoginSession, ProjectChange, ReferenceChange, Role, User, now
 
 BASE_URL = "http://127.0.0.1"
 ORIGIN = {"Origin": BASE_URL}
 COOKIE = "envmonitor_test_session"
+M1_REVISION = "20261205_01"
 
 
 @pytest.fixture
@@ -61,7 +65,7 @@ def test_migration_rolls_back_and_can_be_retried(isolated_engine):
     migrate(isolated_engine, "test")
     migrate(isolated_engine, "test")
     with isolated_engine.connect() as connection:
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "20261204_01"
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == M1_REVISION
         assert connection.scalar(text("SELECT count(*) FROM projects")) == 0
     with pytest.raises(DatabaseSetupError):
         migrate(isolated_engine, "dev")
@@ -245,3 +249,230 @@ def test_database_health_distinguishes_migration_states(isolated_engine, tmp_pat
     with isolated_engine.begin() as connection:
         connection.execute(text("UPDATE alembic_version SET version_num = 'test_wrong_revision'"))
     assert client.get(path).json()["code"] == "version_mismatch"
+
+
+
+def test_upgrade_from_m0_and_restore_isolated_backup(isolated_engine, tmp_path):
+    user_id, project_id, audit_id = uuid4(), uuid4(), uuid4()
+    with isolated_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.upgrade(config, "20261204_01")
+        schema = connection.scalar(text("SELECT current_schema()"))
+        connection.execute(text("""
+            INSERT INTO app_users (id, username, password_hash, role)
+            VALUES (:id, 'upgrade_virtual_user', 'virtual-fixture', 'lab')
+        """), {"id": user_id})
+        connection.execute(text("""
+            INSERT INTO projects (id, name, created_at, updated_at, created_by, updated_by)
+            VALUES (:project, '虚拟迁移项目', now(), now(), :user, :user)
+        """), {"project": project_id, "user": user_id})
+        connection.execute(text("""
+            INSERT INTO project_changes (id, project_id, actor_id, changed_at, action, changes)
+            VALUES (:id, :project, :user, now(), 'create', '{"name": {"to": "虚拟迁移项目"}}')
+        """), {"id": audit_id, "project": project_id, "user": user_id})
+        connection.execute(text("""
+            INSERT INTO login_sessions (token_hash, user_id, expires_at)
+            VALUES ('virtual-fixture', :id, now() + interval '1 hour')
+        """), {"id": user_id})
+        old_rows = {
+            table: connection.execute(text(f"SELECT * FROM {table}")).mappings().one()
+            for table in ("app_users", "projects", "project_changes", "login_sessions")
+        }
+
+    auth = {**os.environ, "PGPASSWORD": isolated_engine.url.password}
+    target = ["--host", "127.0.0.1", "--port", "5432", "--username", "envmonitor_test", "--no-password"]
+    archive = tmp_path / "m0-virtual.dump"
+
+    def pg_tool(args):
+        result = subprocess.run(args, env=auth, capture_output=True, timeout=45, check=False)
+        assert result.returncode == 0, f"{args[0]} failed with exit code {result.returncode}"
+
+    pg_tool(["pg_dump", *target, "--format=custom", "--schema", schema,
+             "--file", str(archive), "envmonitor_test"])
+
+    with isolated_engine.begin() as connection:
+        connection.execute(text("CREATE TABLE reference_changes (placeholder integer)"))
+    client = TestClient(create_app(tmp_path, profile="test", engine=isolated_engine), base_url=BASE_URL)
+    assert client.get("/api/v1/health/database").json()["code"] == "version_mismatch"
+    assert client.post("/api/v1/auth/login", headers=ORIGIN,
+                       json={"username": "upgrade_virtual_user", "password": "virtual"}).json()["code"] == "version_mismatch"
+    with pytest.raises(ProgrammingError):
+        migrate(isolated_engine, "test")
+    with isolated_engine.begin() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "20261204_01"
+        assert connection.scalar(text("SELECT to_regclass('monitoring_sites')")) is None
+        assert connection.scalar(text("SELECT count(*) FROM app_users")) == 1
+        connection.execute(text("DROP TABLE reference_changes"))
+
+    def assert_old_data(connection):
+        for table, old in old_rows.items():
+            current = connection.execute(text(f"SELECT * FROM {table}")).mappings().one()
+            assert {name: current[name] for name in old} == dict(old)
+
+    migrate(isolated_engine, "test")
+    with isolated_engine.begin() as connection:
+        assert_old_data(connection)
+        assert connection.scalar(text("SELECT full_name FROM app_users")) == ""
+        assert connection.scalar(text("SELECT count(*) FROM indicators")) == 14
+        connection.execute(text("UPDATE indicators SET notes = '保留用户配置' WHERE name = '氨氮'"))
+    migrate(isolated_engine, "test")
+    with isolated_engine.begin() as connection:
+        assert connection.scalar(text("SELECT notes FROM indicators WHERE name = '氨氮'")) == "保留用户配置"
+        assert schema.startswith("pytest_") and len(schema) == len("pytest_") + 32
+        connection.execute(DropSchema(schema, cascade=True))
+
+    try:
+        pg_tool(["pg_restore", *target, "--single-transaction", "--exit-on-error",
+                 "--dbname", "envmonitor_test", str(archive)])
+        with isolated_engine.connect() as connection:
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "20261204_01"
+            assert_old_data(connection)
+        migrate(isolated_engine, "test")
+        with isolated_engine.connect() as connection:
+            assert_old_data(connection)
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == M1_REVISION
+    finally:
+        archive.unlink(missing_ok=True)
+
+
+def test_business_guard_blocks_invalid_database_before_ordinary_writes(isolated_engine, tmp_path):
+    client = TestClient(create_app(tmp_path, profile="test", engine=isolated_engine), base_url=BASE_URL)
+    payload = {"username": "virtual", "password": "virtual"}
+
+    def blocked(code, protected=client):
+        login = protected.post("/api/v1/auth/login", headers=ORIGIN, json=payload)
+        assert login.status_code == 503
+        assert login.json()["code"] == code
+        assert set(login.json()) == {"code", "detail"}
+        protected.cookies.set("envmonitor_test_session" if protected is client else "envmonitor_session", "virtual")
+        guarded = protected.get("/api/v1/reference/indicators")
+        assert guarded.json()["code"] == code
+        assert protected.get("/api/v1/health").status_code == 200
+
+    blocked("uninitialized")
+    migrate(isolated_engine, "test")
+    wrong_profile = TestClient(create_app(tmp_path, profile="dev", engine=isolated_engine), base_url=BASE_URL)
+    blocked("wrong_target", wrong_profile)
+    for version in ("20261204_01", "20990101_99"):
+        with isolated_engine.begin() as connection:
+            connection.execute(text("UPDATE alembic_version SET version_num = :version"), {"version": version})
+        blocked("version_mismatch")
+    with isolated_engine.begin() as connection:
+        connection.execute(text("UPDATE alembic_version SET version_num = :version"), {"version": M1_REVISION})
+        connection.execute(text("ALTER TABLE equipment DROP COLUMN serial_no"))
+    blocked("invalid_structure")
+
+
+def test_reference_catalog_profile_and_atomic_import(isolated_engine, tmp_path):
+    migrate(isolated_engine, "test")
+    password = secrets.token_urlsafe(18)
+    with Session(isolated_engine) as db:
+        initialize_admin(db, "catalog_admin", password)
+        db.add(User(username="catalog_lab", password_hash=hasher.hash(password), role=Role.LAB))
+        db.commit()
+
+    def sign_in(username):
+        client = TestClient(create_app(tmp_path, profile="test", engine=isolated_engine), base_url=BASE_URL)
+        assert client.post("/api/v1/auth/login", headers=ORIGIN,
+                           json={"username": username, "password": password}).status_code == 200
+        return client
+
+    admin, lab = sign_in("catalog_admin"), sign_in("catalog_lab")
+    base = "/api/v1/reference"
+    profile_path = "/api/v1/auth/profile"
+
+    def post(resource, values, client=admin):
+        return client.post(f"{base}/{resource}", headers=ORIGIN, json=values)
+
+    def edit(resource, record, values):
+        return admin.put(f"{base}/{resource}/{record['id']}", headers=ORIGIN, json=values)
+
+    def status(resource, record, active):
+        return admin.patch(f"{base}/{resource}/{record['id']}/status", headers=ORIGIN, json={"active": active})
+
+    ammonia = next(row for row in lab.get(base + "/indicators").json() if row["name"] == "氨氮")
+    initial = lab.get(base + "/methods").json()
+    assert [(row["standard_no"], row["version"], row["sample_category"]) for row in initial] == [("HJ 535—2009", "2009", "")]
+    assert post("departments", {"name": "虚拟科室"}, lab).status_code == 403
+    assert admin.post(base + "/departments", json={"name": "虚拟科室"}).status_code == 403
+    department = post("departments", {"name": "虚拟科室"}).json()
+    assert edit("departments", department, {"name": "虚拟科室调整"}).status_code == 200
+    profile = {"full_name": "虚拟实验员", "personnel_no": "001", "department_id": department["id"],
+               "position": "虚拟岗位", "favorite_indicator_ids": [ammonia["id"]]}
+    for extra in ({"role": "admin"}, {"user_id": department["id"]}, {"username": "catalog_admin"}):
+        assert lab.put(profile_path, headers=ORIGIN, json={**profile, **extra}).status_code == 422
+    assert lab.put(profile_path, headers=ORIGIN, json=profile).json() == profile
+    assert lab.get("/api/v1/auth/me").json()["role"] == "lab"
+    assert admin.get(profile_path).json()["full_name"] == ""
+    assert status("departments", department, False).status_code == 200
+    assert admin.put(profile_path, headers=ORIGIN, json=profile).status_code == 422
+    assert lab.put(profile_path, headers=ORIGIN, json=profile).status_code == 200
+    assert lab.post("/api/v1/auth/logout", headers=ORIGIN).status_code == 204
+    lab = sign_in("catalog_lab")
+    assert lab.get(profile_path).json() == profile
+
+    surface = {"name": "虚拟点位甲", "code": "01", "category": "地表水"}
+    assert post("sites", {**surface, "code": 1}).status_code == 422
+    site = post("sites", surface).json()
+    assert post("sites", {**surface, "category": "地下水"}).status_code == 201
+    assert post("sites", {**surface, "code": "1"}).status_code == 201
+    assert post("sites", {**surface, "code": " 01 "}).status_code == 409
+    assert edit("sites", site, {**surface, "name": "虚拟点位甲调整"}).status_code == 200
+    assert status("sites", site, False).status_code == 200
+    assert lab.get(base + "/sites", params={"category": "地表水", "active": False}).json()[0]["code"] == "01"
+
+    import_path = "sites/import"
+    bad = {"text": "水样类别\t点位编号\t点位名称\n地表水\t01\t冲突\n雨水\t02\t错误\n地下水\t003\t重复\n地下水\t003\t重复\n错误行"}
+    preview = post(import_path + "/preview", bad).json()
+    assert [row["line"] for row in preview] == [2, 3, 4, 5, 6]
+    assert all(row["errors"] for row in preview)
+    assert post(import_path, bad).status_code == 409
+    good = {"text": "地表水\t004\t虚拟点位乙\n地下水\t004\t虚拟点位丙"}
+    assert post(import_path + "/preview", good).json()[0]["code"] == "004"
+    assert post("sites", {"name": "并发新增", "code": "004", "category": "地下水"}).status_code == 201
+    assert post(import_path, good).status_code == 409
+    assert all(row["category"] == "地下水" for row in lab.get(base + "/sites", params={"search": "004"}).json())
+    assert post(import_path, {"text": "地表水\t005\t批量新增"}).json() == {"created": 1}
+
+    indicator = post("indicators", {"name": "虚拟指标"}).json()
+    assert edit("indicators", indicator, {"name": "虚拟指标调整"}).status_code == 200
+    method = {"name": "虚拟测试方法", "indicator_id": indicator["id"], "standard_no": "虚拟标准", "version": "A"}
+    first = post("methods", method).json()
+    second = post("methods", {**method, "version": "B"}).json()
+    assert first["id"] != second["id"]
+    assert post("methods", method).status_code == 409
+    assert edit("methods", first, {"version": "B"}).status_code == 422
+    assert edit("methods", first, {"notes": "虚拟方法备注", "sample_category": "地表水"}).status_code == 200
+    assert status("methods", first, False).status_code == 200
+
+    combo = {"name": "虚拟分瓶组合", "indicator_ids": [ammonia["id"], indicator["id"]]}
+    bottle = post("bottles", combo).json()
+    assert edit("bottles", bottle, {**combo, "indicator_ids": [indicator["id"], indicator["id"]]}).status_code == 422
+    assert edit("bottles", bottle, {**combo, "indicator_ids": [indicator["id"]]}).status_code == 200
+    assert status("bottles", bottle, False).status_code == 200
+    assert status("indicators", indicator, False).status_code == 200
+    assert post("bottles", {**combo, "name": "新的虚拟组合"}).status_code == 422
+    assert post("bottles/apply-templates", {}).json() == {"created": 10, "skipped": 0}
+    seeded = next(row for row in lab.get(base + "/bottles").json() if row["name"] == "总磷单瓶")
+    assert edit("bottles", seeded, {"name": "自定义虚拟组合", "indicator_ids": [ammonia["id"]]}).status_code == 200
+    assert post("bottles/apply-templates", {}).json() == {"created": 0, "skipped": 10}
+    assert lab.get(base + "/bottles", params={"search": "自定义"}).json()[0]["id"] == seeded["id"]
+
+    device = {"name": "虚拟仪器", "code": "001", "model": "V1850", "category": "分光光度计"}
+    one = post("equipment", device).json()
+    assert post("equipment", {**device, "code": "002"}).status_code == 201
+    assert post("equipment", device).status_code == 409
+    assert edit("equipment", one, {**device, "location": "虚拟位置"}).status_code == 200
+    assert status("equipment", one, False).status_code == 200
+    assert lab.get(base + "/equipment", params={"search": "V1850", "active": True}).json()[0]["code"] == "002"
+    with isolated_engine.begin() as connection:
+        connection.execute(text("ALTER TABLE reference_changes ADD CHECK (action <> 'import') NOT VALID"))
+    assert post(import_path, {"text": "地表水\t006\t审计失败行"}).status_code == 503
+    assert lab.get(base + "/sites", params={"search": "006"}).json() == []
+    with Session(isolated_engine) as db:
+        assert db.scalar(select(ReferenceChange).where(ReferenceChange.resource == "profile")).changes["full_name"]["to"] == "已修改"
+        changes = db.scalars(select(ReferenceChange).where(ReferenceChange.record_id == UUID(one["id"]))
+                             .order_by(ReferenceChange.changed_at)).all()
+        assert [change.action for change in changes] == ["create", "edit", "status"]
+        assert changes[-1].changes == {"active": {"from": True, "to": False}}

@@ -11,7 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import auth, projects
+from . import auth, projects, reference
 from .db import DatabaseSetupError, Profile, check_database, database_engine
 from .local_runtime import record_event
 
@@ -48,6 +48,7 @@ def service_info() -> ServiceInfo:
 
 api.include_router(auth.router)
 api.include_router(projects.router)
+api.include_router(reference.router)
 
 
 def create_app(
@@ -93,7 +94,9 @@ def create_app(
         errors = exc.errors()
         blank_name = any(error["loc"] == ("body", "name") and error["type"] == "string_too_short"
                          for error in errors)
-        detail = "请输入项目名称。" if blank_name else "请求参数无效，请检查输入。"
+        detail = "请求参数无效，请检查输入。"
+        if blank_name:
+            detail = "请输入项目名称。" if _request.url.path.startswith("/api/v1/projects") else "请输入名称。"
         return JSONResponse({"detail": detail}, status_code=422)
 
     @app.exception_handler(DatabaseSetupError)

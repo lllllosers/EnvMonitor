@@ -13,6 +13,7 @@ const exiting = ref(false)
 const passwordOpen = ref(false)
 
 function accountAction(command: string) {
+  if (command === 'profile') void router.push('/profile')
   if (command === 'password') passwordOpen.value = true
   if (command === 'logout') void exit()
 }
@@ -92,6 +93,7 @@ async function exit() {
             </el-button>
             <template #dropdown>
               <el-dropdown-menu>
+                <el-dropdown-item command="profile">个人资料</el-dropdown-item>
                 <el-dropdown-item command="password">修改密码</el-dropdown-item>
                 <el-dropdown-item command="logout" divided>退出登录</el-dropdown-item>
               </el-dropdown-menu>
@@ -100,7 +102,9 @@ async function exit() {
         </div>
       </header>
       <main class="workspace">
-        <RouterView />
+        <RouterView v-slot="{ Component, route }">
+          <component :is="Component" :key="route.path.startsWith('/reference/') ? route.path : undefined" />
+        </RouterView>
       </main>
     </div>
     <PasswordDialog v-model="passwordOpen" />
