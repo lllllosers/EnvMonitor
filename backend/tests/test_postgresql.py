@@ -1,6 +1,7 @@
 import os
 import secrets
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import timedelta
 from uuid import UUID, uuid4
@@ -23,7 +24,7 @@ from envmonitor.models import Indicator, LoginSession, ProjectChange, ReferenceC
 BASE_URL = "http://127.0.0.1"
 ORIGIN = {"Origin": BASE_URL}
 COOKIE = "envmonitor_test_session"
-M1_REVISION = "20261205_02"
+M1_REVISION = "20261205_03"
 PRE_UI03 = "20261205_01"
 
 
@@ -390,6 +391,225 @@ def test_upgrade_from_m0_and_restore_isolated_backup(isolated_engine, tmp_path):
         archive.unlink(missing_ok=True)
 
 
+
+def test_m1c_upgrade_from_r05_backup_preserves_projects_and_reference_data(isolated_engine, tmp_path):
+    user_id, project_id, site_id = uuid4(), uuid4(), uuid4()
+    with isolated_engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.upgrade(config, "20261205_02")
+        schema = connection.scalar(text("SELECT current_schema()"))
+        connection.execute(text("""
+            INSERT INTO app_users (id, username, password_hash, role, full_name)
+            VALUES (:id, 'm1c_virtual_legacy', 'virtual-fixture', 'lab', '虚拟人员')
+        """), {"id": user_id})
+        connection.execute(text("""
+            INSERT INTO projects (id, name, description, created_at, updated_at, created_by, updated_by)
+            VALUES (:id, '虚拟历史项目', '虚拟保留说明', now(), now(), :user, :user)
+        """), {"id": project_id, "user": user_id})
+        connection.execute(text("""
+            INSERT INTO monitoring_sites (id, name, category, code, quality_target, region, notes)
+            VALUES (:id, '虚拟旧点位', '地表水', '001', 'Ⅱ类', '虚拟地区', '虚拟旧备注')
+        """), {"id": site_id})
+        original = {table: connection.execute(text(f"SELECT * FROM {table}")).mappings().all()
+                    for table in ("projects", "app_users", "monitoring_sites", "indicators", "method_versions")}
+
+    archive = tmp_path / "r05-virtual.dump"
+    run_backup_tool(isolated_engine, "pg_dump", "--format=custom", "--schema", schema,
+                    "--file", str(archive), "envmonitor_test")
+
+    def assert_preserved(connection):
+        for table, previous in original.items():
+            current = {row["id"]: row for row in connection.execute(text(f"SELECT * FROM {table}")).mappings()}
+            assert len(current) == len(previous)
+            assert all({key: current[row["id"]][key] for key in row} == dict(row) for row in previous)
+
+    try:
+        with isolated_engine.begin() as connection:
+            connection.execute(text("CREATE TABLE samples (placeholder integer)"))
+        with pytest.raises(ProgrammingError):
+            migrate(isolated_engine, "test")
+        with isolated_engine.begin() as connection:
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "20261205_02"
+            assert connection.scalar(text("SELECT to_regclass('sample_receipts')")) is None
+            assert "business_year" not in connection.execute(text("SELECT * FROM projects")).keys()
+            assert_preserved(connection)
+            connection.execute(text("DROP TABLE samples"))
+
+        migrate(isolated_engine, "test")
+        migrate(isolated_engine, "test")
+        with isolated_engine.begin() as connection:
+            assert_preserved(connection)
+            assert connection.execute(text("SELECT business_year, series_id, expected_bottles FROM projects")).one() == (None, None, None)
+            assert connection.scalar(text("SELECT count(*) FROM samples")) == 0
+            assert schema.startswith("pytest_") and len(schema) == len("pytest_") + 32
+            connection.execute(DropSchema(schema, cascade=True))
+
+        run_backup_tool(isolated_engine, "pg_restore", "--single-transaction", "--exit-on-error",
+                        "--dbname", "envmonitor_test", str(archive))
+        with isolated_engine.connect() as connection:
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "20261205_02"
+            assert_preserved(connection)
+        migrate(isolated_engine, "test")
+        with isolated_engine.connect() as connection:
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == M1_REVISION
+            assert_preserved(connection)
+    finally:
+        archive.unlink(missing_ok=True)
+
+
+
+def test_sample_receipts_recognition_history_and_protection(isolated_engine, tmp_path):
+    migrate(isolated_engine, "test")
+    password = secrets.token_urlsafe(18)
+    with Session(isolated_engine) as db:
+        initialize_admin(db, "m1c_virtual_admin", password)
+        db.add(User(username="m1c_virtual_lab", password_hash=hasher.hash(password), role=Role.LAB))
+        db.commit()
+
+    def logged_in(username):
+        client = TestClient(create_app(tmp_path, profile="test", engine=isolated_engine), base_url=BASE_URL)
+        assert client.post("/api/v1/auth/login", headers=ORIGIN,
+                           json={"username": username, "password": password}).status_code == 200
+        return client
+
+    admin, lab = logged_in("m1c_virtual_admin"), logged_in("m1c_virtual_lab")
+    base = "/api/v1"
+
+    def write(method, path, data=None, client=lab):
+        return client.request(method, base + path, headers=ORIGIN, json=data)
+
+    def create(path, data, client=lab):
+        response = write("POST", path, data, client)
+        assert response.status_code == 201, response.json()
+        return response.json()
+
+    series = create("/reference/series", {"name": "虚拟长期系列"}, admin)
+    project_data = {"name": "虚拟例行监测", "series_id": series["id"], "business_year": 2026,
+                    "period_type": "月度", "period_month": 12, "business_type": "例行监测",
+                    "expected_bottles": 1, "notified_on": "2026-12-01"}
+    project = create("/projects", project_data)
+    project_path = "/projects/" + project["id"]
+    separate = create("/projects", {"name": "虚拟采测分离", "business_type": "采测分离"})
+    other = create("/projects", {"name": "虚拟分期项目", "series_id": series["id"],
+                                 "business_year": 2027, "period_type": "季度", "period_quarter": 1})
+    assert [row["id"] for row in lab.get(base + "/projects", params={
+        "business_year": 2026, "period_month": 12, "series_id": series["id"], "business_type": "例行监测",
+    }).json()] == [project["id"]]
+    assert lab.get(base + "/projects", params={"period_quarter": 1}).json()[0]["id"] == other["id"]
+    assert write("DELETE", "/reference/series/" + series["id"], client=admin).status_code == 409
+    assert write("PUT", "/reference/series/" + series["id"], {"name": "虚拟不同业务"}, admin).status_code == 409
+
+    river = create("/reference/sites", {"name": "虚拟河点", "category": "地表水", "code": "01"}, admin)
+    longer = create("/reference/sites", {"name": "虚拟长代码点", "category": "地表水", "code": "010"}, admin)
+    variant = create("/reference/sites", {"name": "虚拟带后缀点", "category": "地表水", "code": "01-01"}, admin)
+    ground = create("/reference/sites", {"name": "虚拟井", "category": "地下水", "code": "01"}, admin)
+    waste = create("/reference/sites", {"name": "虚拟排放点", "category": "污水", "code": "01"}, admin)
+    inactive = create("/reference/sites", {"name": "虚拟停用点", "category": "地表水", "code": "02"}, admin)
+    assert write("PATCH", f"/reference/sites/{inactive['id']}/status", {"active": False}, admin).status_code == 200
+
+    def preview(project_id, *codes):
+        response = write("POST", f"/samples/projects/{project_id}/preview", {
+            "samples": [{"original_code": code} for code in codes],
+        })
+        assert response.status_code == 200
+        return response.json()
+
+    first, long, ambiguous, dx, fs, wt, bad_month, stopped, unknown, exponent = preview(
+        project["id"], "202612db01", "202612DB010", "202612DB01-01", "202612DX01", "202612FS01",
+        "202612WT01-01", "202613DB01", "202612DB02", "0001", "1.2E+19",
+    )
+    assert [row["actual_site_id"] for row in (first, long, dx, fs)] == [river["id"], longer["id"], ground["id"], waste["id"]]
+    assert ambiguous["actual_site_id"] is None and "多种解释" in ambiguous["status"]
+    assert wt["marker"] == "WT" and wt["suffix"] == "-01" and wt["actual_category"] == "" and wt["actual_site_id"] is None
+    assert "月份无效" in bad_month["status"] and "停用" in stopped["status"]
+    assert unknown["actual_category"] == "" and "科学计数法" in exponent["status"]
+    assert preview(project["id"], "202612DB01-X")[0]["suffix"] == "-X"
+    digits = "00001234567890123456"
+    assert preview(project["id"], digits)[0]["actual_category"] == ""
+    surface, separate_dx, short_number = preview(separate["id"], digits, "202612DX01", "12345")
+    assert (surface["actual_category"], separate_dx["actual_category"], short_number["actual_category"]) == ("地表水", "地下水", "")
+    assert not surface["actual_site_id"] and not separate_dx["year_month"] and separate_dx["actual_site_id"] is None
+    assert write("DELETE", "/reference/sites/" + variant["id"], client=admin).status_code == 204
+
+    paste = write("POST", "/samples" + project_path + "/paste", {"text": digits + "\n0001"})
+    assert paste.json() == [{"original_code": digits}, {"original_code": "0001"}]
+    extended = write("POST", "/samples" + project_path + "/paste", {
+        "text": "原始瓶身编号\t点位代码\t采样日期\t拟检指标\n虚拟瓶\tFS01\t2026-12-04\t氨氮",
+    })
+    assert extended.status_code == 200 and extended.json()[0]["site_id"] == waste["id"]
+    assert write("POST", "/samples" + project_path + "/paste", {"text": "原始瓶身编号\t未知列\n虚拟瓶\t值"}).status_code == 422
+
+    indicator = create("/reference/indicators", {"name": "虚拟指标"}, admin)
+    bottle = create("/reference/bottles", {"name": "虚拟分瓶", "indicator_ids": [indicator["id"]]}, admin)
+    receiver = admin.get(base + "/samples/receivers").json()
+    receiver_id = next(person["id"] for person in receiver if person["name"] == "m1c_virtual_admin")
+    sample = {"original_code": "202612DB01", "bottle_id": bottle["id"], "indicator_ids": [indicator["id"]]}
+    batch = {"request_id": str(uuid4()), "received_at": "2026-12-05T08:00:00+08:00", "receiver_id": receiver_id,
+             "samples": [sample, sample], "checklist_status": "未收到"}
+    receipts = "/samples" + project_path + "/receipts"
+    assert write("POST", receipts, batch).status_code == 409
+    confirmed = {**batch, "confirm_duplicates": True}
+    retry_client = logged_in("m1c_virtual_lab")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(create, receipts, confirmed, client) for client in (lab, retry_client)]
+        result, replayed = (attempt.result(timeout=12) for attempt in attempts)
+    assert replayed == result
+    assert write("POST", receipts, {**confirmed, "notes": "虚拟内容变化"}).status_code == 409
+    rows = lab.get(base + "/samples", params={"project_id": project["id"]}).json()["rows"]
+    assert len({row["id"] for row in rows}) == 2
+    assert all(row["receiver_id"] == receiver_id and row["recorded_by"] != receiver_id for row in rows)
+    assert all(row["site_snapshot"]["name"] == "虚拟河点" and row["status"] == "已接收" for row in rows)
+    assert lab.get(base + project_path).json()["received_count"] == 2
+    assert write("PATCH", "/samples/receipts/" + result["receipt_id"] + "/checklist", {"checklist_status": "已核对"}).status_code == 200
+    assert lab.get(base + "/samples/" + rows[0]["id"]).json()["checklist_status"] == "已核对"
+    second_batch = create(receipts, {"request_id": str(uuid4()), "samples": [{"original_code": digits}]})
+    assert second_batch["receipt_id"] != result["receipt_id"]
+    assert lab.get(base + project_path).json()["pending_count"] == 1
+
+    cross = create("/samples/projects/" + other["id"] + "/receipts", {
+        "request_id": str(uuid4()), "confirm_duplicates": True, "samples": [sample],
+    })
+    assert cross["receipt_id"]
+    assert "其他项目" in preview(project["id"], sample["original_code"])[0]["duplicates"][-1]
+    assert lab.get(base + "/samples", params={"site_id": river["id"]}).json()["total"] == 3
+    assert lab.get(base + "/samples", params={"site_id": river["id"], "series_id": series["id"], "business_year": 2027}).json()["total"] == 1
+    assert lab.get(base + "/samples", params={"unlinked": True, "search": digits}).json()["rows"][0]["original_code"] == digits
+
+    invalid_batch = {"request_id": str(uuid4()), "samples": [
+        {"original_code": "虚拟待回滚瓶"}, {"original_code": "虚拟错误瓶", "category": "污水", "site_id": river["id"]},
+    ]}
+    assert write("POST", receipts, invalid_batch).status_code == 422
+    assert lab.get(base + "/samples", params={"search": "虚拟待回滚瓶"}).json()["total"] == 0
+    assert write("PATCH", f"/reference/indicators/{indicator['id']}/status", {"active": False}, admin).status_code == 200
+    invalid_combo = {"request_id": str(uuid4()), "samples": [{"original_code": "虚拟停用冲突", "bottle_id": bottle["id"]}]}
+    assert write("POST", receipts, invalid_combo).status_code == 422
+    assert write("DELETE", "/reference/bottles/" + bottle["id"], client=admin).status_code == 409
+
+    site_path = "/reference/sites/" + river["id"]
+    assert write("DELETE", site_path, client=admin).status_code == 409
+    site_edit = {"name": "虚拟河点更正", "category": "地表水", "code": "01"}
+    assert write("PUT", site_path, site_edit, admin).status_code == 409
+    assert write("PUT", site_path, {**site_edit, "code": "9", "correction_reason": "虚拟说明"}, admin).status_code == 409
+    assert write("PUT", site_path, {**site_edit, "correction_reason": "虚拟名称录入纠错"}, admin).status_code == 200
+
+    sample_path = "/samples/" + rows[0]["id"]
+    corrected = write("PUT", sample_path, {
+        **sample, "site_id": river["id"], "category": "地表水", "auto_match": False, "reviewed": True,
+        "notes": "虚拟纠错备注", "reason": "虚拟补记",
+    })
+    assert corrected.status_code == 200
+    assert corrected.json()["site_snapshot"]["name"] == "虚拟河点"
+    assert write("PATCH", sample_path + "/cancel", {"reason": "虚拟重复登记"}).status_code == 200
+    assert lab.get(base + sample_path).json()["cancel_reason"] == "虚拟重复登记"
+    assert write("DELETE", sample_path).status_code == 405
+    with Session(isolated_engine) as db:
+        entries = db.scalars(select(ReferenceChange).where(ReferenceChange.record_id == UUID(rows[0]["id"]))
+                             .order_by(ReferenceChange.changed_at)).all()
+        assert [entry.action for entry in entries] == ["receive", "edit", "cancel"]
+        assert entries[1].changes["reason"]["to"] == "虚拟补记"
+
+
 def test_business_guard_blocks_invalid_database_before_ordinary_writes(isolated_engine, tmp_path):
     client = TestClient(create_app(tmp_path, profile="test", engine=isolated_engine), base_url=BASE_URL)
     payload = {"username": "virtual", "password": "virtual"}
@@ -408,7 +628,7 @@ def test_business_guard_blocks_invalid_database_before_ordinary_writes(isolated_
     migrate(isolated_engine, "test")
     wrong_profile = TestClient(create_app(tmp_path, profile="dev", engine=isolated_engine), base_url=BASE_URL)
     blocked("wrong_target", wrong_profile)
-    for version in ("20261204_01", PRE_UI03, "20990101_99"):
+    for version in ("20261204_01", PRE_UI03, "20261205_02", "20990101_99"):
         with isolated_engine.begin() as connection:
             connection.execute(text("UPDATE alembic_version SET version_num = :version"), {"version": version})
         blocked("version_mismatch")

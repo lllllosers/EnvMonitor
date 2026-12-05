@@ -11,7 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import auth, projects, reference
+from . import auth, projects, reference, samples
 from .db import DatabaseSetupError, Profile, check_database, database_engine
 from .local_runtime import record_event
 
@@ -49,6 +49,7 @@ def service_info() -> ServiceInfo:
 api.include_router(auth.router)
 api.include_router(projects.router)
 api.include_router(reference.router)
+api.include_router(samples.router)
 
 
 def create_app(

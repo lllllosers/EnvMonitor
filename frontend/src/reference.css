@@ -36,6 +36,24 @@
 .reference-detail-fields { margin: 8px 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 10px 16px; }
 .reference-detail-fields dt { color: var(--muted); }
 .reference-detail-fields dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.entry-input { box-sizing: border-box; width: 100%; min-width: 0; min-height: 36px; border: 1px solid #d4dce5; border-radius: 6px; color: var(--slate); padding: 7px 9px; font: inherit; background: #fff; }
+.entry-input:focus { outline: 2px solid var(--teal); outline-offset: 1px; }
+.sample-fields, .sample-filters { border: 0; padding: 0; margin: 12px 0; min-width: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); gap: 12px; }
+.sample-fields > label, .sample-filters > label { display: grid; align-content: start; gap: 4px; color: var(--slate); font-size: .88rem; }
+.sample-heading, .receipt-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.sample-catalog { padding: 13px; }
+.sample-total, .project-period, .sample-heading p { color: var(--muted); font-size: .85rem; }
+.sample-table th, .sample-table td { padding-inline: 9px; }
+.sample-table td[data-label="操作"] { width: auto; }
+.sample-checks { display: grid; gap: 6px; font-size: .88rem; }
+.receipt-dialog.el-dialog { width: min(790px, calc(100vw - 24px)); margin-top: min(8vh, 60px); }
+.receipt-paste { display: grid; gap: 8px; margin: 14px 0; color: var(--muted); font-size: .88rem; }
+.receipt-quick { display: flex; gap: 8px; margin: 14px 0; }
+.receipt-rows { margin: 0; padding: 0; list-style: none; }
+.receipt-rows li { padding: 9px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.receipt-rows p { margin: 3px 0; color: var(--muted); font-size: .87rem; }
+.receipt-rows .reference-error { color: #a82c30; }
+.panel > .sample-filters { padding: 0 14px; }
 .reference-correction { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; }
 .reference-correction input { accent-color: var(--teal); }
 .method-heading { margin: 18px 0; justify-content: flex-start; overflow-wrap: anywhere; }
@@ -58,6 +76,9 @@
 .import-preview ol { padding-left: 0; list-style: none; }
 .import-preview li { padding: 7px 0; border-top: 1px solid var(--line); }
 @media (max-width: 720px) {
+  .sample-catalog { padding: 10px 4px; }
+  .sample-fields, .sample-filters { grid-template-columns: minmax(0, 1fr); }
+  .receipt-quick { flex-wrap: wrap; }
   .reference-tabs { gap: 2px 8px; margin-bottom: 14px; }
   .reference-row { display: block; padding: 13px; }
   .reference-row-controls { margin-top: 6px; }

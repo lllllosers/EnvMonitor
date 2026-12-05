@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Folder, View } from '@element-plus/icons-vue'
-import { formatDate, statusStyles } from '../projects'
+import { formatDate, periodLabel, statusStyles } from '../projects'
 import type { Project, ProjectStatus } from '../projects'
 
 defineProps<{ rows: Project[]; emptyText: string }>()
@@ -14,6 +14,9 @@ defineProps<{ rows: Project[]; emptyText: string }>()
           <el-icon :size="17"><Folder /></el-icon>
           {{ row.name }}
         </RouterLink>
+        <div v-if="row.series_name || periodLabel(row)" class="project-period">
+          {{ [row.series_name, periodLabel(row)].filter(Boolean).join(' · ') }}
+        </div>
       </template>
     </el-table-column>
     <el-table-column label="状态" width="115">

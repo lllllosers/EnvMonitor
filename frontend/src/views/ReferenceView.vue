@@ -61,6 +61,7 @@ const inspecting = ref<ReferenceRecord>()
 const detailOpen = ref(false)
 const changedCategory = ref(false)
 const confirmedCorrection = ref(false)
+const siteCorrection = ref('')
 const saving = ref(false)
 const changing = ref(false)
 const saveError = ref('')
@@ -121,6 +122,7 @@ function openForm(row?: ReferenceRecord, newVersion = false) {
   methodCategories.value = Array.isArray(row?.sample_categories) ? [...row.sample_categories] : []
   changedCategory.value = false
   confirmedCorrection.value = false
+  siteCorrection.value = ''
   saveError.value = ''
   formOpen.value = true
 }
@@ -166,6 +168,7 @@ async function save() {
     values[field.key] = value
   }
   if (changedCategory.value) values.confirm_evaluation_change = true
+  if (sites.value && editing.value && siteCorrection.value.trim()) values.correction_reason = siteCorrection.value.trim()
   if (changesMethodIdentity.value) {
     if (!confirmedCorrection.value) {
       saveError.value = '请确认本次是录入纠错。'
@@ -416,6 +419,9 @@ function fillV1850() {
         <label v-if="changesMethodIdentity" class="reference-correction">
           <input v-model="confirmedCorrection" type="checkbox" :disabled="saving" /> 确认这是录入纠错
         </label>
+        <el-form-item v-if="sites && editing" label="原点位资料纠错原因">
+          <el-input v-model="siteCorrection" maxlength="500" placeholder="有样品引用且需纠正原点位资料时填写，新位置请另建点位" />
+        </el-form-item>
         <p v-if="saveError" class="reference-error" role="alert">{{ saveError }}</p>
         <div class="dialog-actions">
           <el-button :disabled="saving" @click="formOpen = false">取消</el-button>
@@ -432,6 +438,9 @@ function fillV1850() {
           </template>
           <dt>状态</dt><dd>{{ inspecting.active ? '启用' : '停用' }}</dd>
         </dl>
+        <RouterLink v-if="sites" class="reference-detail-link" :to="{ path: '/samples', query: { site_id: inspecting.id } }">
+          查看此点位历史样品
+        </RouterLink>
       </template>
     </el-dialog>
     <SiteImportDialog v-if="sites" v-model="importOpen" :headers="waterOptions.site_import_headers" @imported="load" />

@@ -13,6 +13,18 @@ export const statusStyles: Record<ProjectStatus, string> = {
 export interface ProjectInput {
   name: string
   description: string
+  series_id?: string | null
+  business_year?: number | null
+  period_type?: string
+  period_month?: number | null
+  period_quarter?: number | null
+  period_notes?: string
+  business_type?: string
+  client_name?: string
+  sampling_organization?: string
+  notified_on?: string | null
+  expected_bottles?: number | null
+  due_on?: string | null
 }
 
 export interface Project extends ProjectInput {
@@ -22,6 +34,20 @@ export interface Project extends ProjectInput {
   updated_at: string
   created_by: string
   updated_by: string
+  series_name: string
+  received_count?: number
+  pending_count?: number
+}
+
+export const businessTypes = ['例行监测', '委托监测', '采测分离', '其他']
+export const periodTypes = ['月度', '季度', '其他']
+export const months = Array.from({ length: 12 }, (_, index) => index + 1)
+export const quarters = [1, 2, 3, 4]
+
+export function periodLabel(project: Project) {
+  return [project.business_year && project.business_year + ' 年',
+    project.period_month && project.period_month + ' 月',
+    project.period_quarter && '第 ' + project.period_quarter + ' 季度', project.period_notes].filter(Boolean).join(' · ')
 }
 
 interface Overview {
@@ -34,10 +60,11 @@ export function formatDate(value: string) {
   return dateFormat.format(new Date(value))
 }
 
-export function listProjects(search: string, status: ProjectStatus | 'all', signal: AbortSignal) {
+export function listProjects(search: string, status: ProjectStatus | 'all', signal: AbortSignal, filters: Record<string, string> = {}) {
   const params = new URLSearchParams()
   if (search.trim()) params.set('search', search.trim())
   if (status !== 'all') params.set('status', status)
+  for (const [key, value] of Object.entries(filters)) if (value) params.set(key, value)
   return request<Project[]>(`/projects?${params}`, { signal })
 }
 

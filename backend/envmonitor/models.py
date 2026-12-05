@@ -1,8 +1,11 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from enum import StrEnum
 from uuid import UUID, uuid4
 
-from sqlalchemy import JSON, CheckConstraint, Column, DateTime, ForeignKey, String, Table, UniqueConstraint, text
+from sqlalchemy import (
+    JSON, CheckConstraint, Column, DateTime, ForeignKey, ForeignKeyConstraint, Index, String, Table,
+    UniqueConstraint, text,
+)
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -62,6 +65,12 @@ class Project(Base):
     __table_args__ = (
         CheckConstraint("name ~ '[^[:space:]]'", name="ck_project_name"),
         CheckConstraint("status IN ('进行中', '分析中', '已完成', '已归档')", name="ck_project_status"),
+        CheckConstraint("business_year BETWEEN 1900 AND 9999", name="ck_project_business_year"),
+        CheckConstraint("business_type IN ('', '例行监测', '委托监测', '采测分离', '其他')", name="ck_project_business_type"),
+        CheckConstraint("(period_type = '月度' AND period_month IS NOT NULL AND period_month BETWEEN 1 AND 12 AND period_quarter IS NULL) OR "
+                        "(period_type = '季度' AND period_quarter IS NOT NULL AND period_quarter BETWEEN 1 AND 4 AND period_month IS NULL) OR "
+                        "(period_type IN ('', '其他') AND period_month IS NULL AND period_quarter IS NULL)", name="ck_project_period"),
+        CheckConstraint("expected_bottles >= 0", name="ck_project_expected_bottles"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -72,6 +81,20 @@ class Project(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     created_by: Mapped[UUID] = mapped_column(ForeignKey("app_users.id"))
     updated_by: Mapped[UUID] = mapped_column(ForeignKey("app_users.id"))
+    series_id: Mapped[UUID | None] = mapped_column(ForeignKey("monitoring_series.id"), index=True)
+    business_year: Mapped[int | None]
+    period_type: Mapped[str] = mapped_column(String(12), server_default="")
+    period_month: Mapped[int | None]
+    period_quarter: Mapped[int | None]
+    period_notes: Mapped[str] = mapped_column(String(160), server_default="")
+    business_type: Mapped[str] = mapped_column(String(16), server_default="")
+    client_name: Mapped[str] = mapped_column(String(160), server_default="")
+    sampling_organization: Mapped[str] = mapped_column(String(160), server_default="")
+    notified_on: Mapped[date | None]
+    expected_bottles: Mapped[int | None]
+    due_on: Mapped[date | None]
+
+    series: Mapped["MonitoringSeries | None"] = relationship()
 
 
 class ProjectChange(Base):
@@ -110,6 +133,11 @@ class CatalogRecord:
 class Department(CatalogRecord, Base):
     __tablename__ = "departments"
     __table_args__ = (UniqueConstraint("name", name="uq_department_name"),)
+
+
+class MonitoringSeries(CatalogRecord, Base):
+    __tablename__ = "monitoring_series"
+    __table_args__ = (UniqueConstraint("name", name="uq_monitoring_series_name"),)
 
 
 class MonitoringSite(CatalogRecord, Base):
@@ -188,3 +216,66 @@ class ReferenceChange(Base):
     changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     action: Mapped[str] = mapped_column(String(12))
     changes: Mapped[dict] = mapped_column(JSON)
+
+
+class SampleReceipt(Base):
+    __tablename__ = "sample_receipts"
+    __table_args__ = (
+        UniqueConstraint("id", "project_id", name="uq_receipt_project"),
+        CheckConstraint("checklist_status IN ('未收到', '待核对', '已核对')", name="ck_receipt_checklist"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id"), index=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    receiver_id: Mapped[UUID] = mapped_column(ForeignKey("app_users.id"))
+    receiver_name: Mapped[str] = mapped_column(String(100))
+    recorded_by: Mapped[UUID] = mapped_column(ForeignKey("app_users.id"))
+    sender: Mapped[str] = mapped_column(String(160), server_default="")
+    notes: Mapped[str] = mapped_column(String(500), server_default="")
+    checklist_status: Mapped[str] = mapped_column(String(16))
+    request_digest: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+sample_indicators = Table(
+    "sample_indicators", Base.metadata,
+    Column("sample_id", ForeignKey("samples.id"), primary_key=True),
+    Column("indicator_id", ForeignKey("indicators.id"), primary_key=True, index=True),
+)
+
+
+class Sample(Base):
+    __tablename__ = "samples"
+    __table_args__ = (
+        ForeignKeyConstraint(["receipt_id", "project_id"], ["sample_receipts.id", "sample_receipts.project_id"]),
+        CheckConstraint(f"category IN ('', {WATER_VALUES_SQL})", name="ck_sample_category"),
+        CheckConstraint("status IN ('已接收', '待核对', '已取消')", name="ck_sample_status"),
+        CheckConstraint("NOT blind OR site_id IS NULL", name="ck_sample_blind_site"),
+        CheckConstraint("original_code ~ '[^[:space:]]'", name="ck_sample_original_code"),
+        CheckConstraint("(status = '已取消') = (cancel_reason <> '')", name="ck_sample_cancel_reason"),
+        Index("ix_samples_project_code", "project_id", "original_code"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id"))
+    receipt_id: Mapped[UUID] = mapped_column(index=True)
+    original_code: Mapped[str] = mapped_column(String(160), index=True)
+    category: Mapped[str] = mapped_column(String(16))
+    site_id: Mapped[UUID | None] = mapped_column(ForeignKey("monitoring_sites.id"), index=True)
+    site_snapshot: Mapped[dict | None] = mapped_column(JSON)
+    recognition: Mapped[dict] = mapped_column(JSON)
+    blind: Mapped[bool]
+    sampled_on: Mapped[date | None]
+    received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    bottle_id: Mapped[UUID | None] = mapped_column(ForeignKey("bottle_combinations.id"), index=True)
+    bottle_name: Mapped[str] = mapped_column(String(160))
+    indicator_snapshot: Mapped[list[dict]] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String(16))
+    cancel_reason: Mapped[str] = mapped_column(String(500), server_default="")
+    notes: Mapped[str] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_by: Mapped[UUID] = mapped_column(ForeignKey("app_users.id"))
+
+    indicators: Mapped[list[Indicator]] = relationship(secondary=sample_indicators, order_by=Indicator.id)

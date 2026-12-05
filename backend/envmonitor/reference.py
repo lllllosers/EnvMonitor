@@ -17,8 +17,8 @@ from .auth import current_user, same_origin
 from .db import DbSession
 from .models import (
     BottleCombination, Department, Equipment, Indicator, MethodVersion,
-    MonitoringSite, ReferenceChange, Role, SURFACE_TARGETS, User, WATER_CODES, WaterCategory,
-    bottle_indicators, user_indicators,
+    MonitoringSeries, MonitoringSite, Project, ReferenceChange, Role, Sample, SURFACE_TARGETS, User,
+    WATER_CODES, WaterCategory, bottle_indicators, sample_indicators, user_indicators,
 )
 
 router = APIRouter(tags=["基础资料"])
@@ -47,6 +47,7 @@ DUPLICATES = {
     "uq_method_version": "该指标下相同标准编号和版本已存在。",
     "uq_bottle_name": "该分瓶组合名称已存在。",
     "uq_equipment_code": "该设备管理编号已存在（含停用记录）。",
+    "uq_monitoring_series_name": "该监测系列名称已存在。",
 }
 
 
@@ -78,6 +79,7 @@ class SiteInput(NamedInput):
 
 class SiteEdit(SiteInput):
     confirm_evaluation_change: bool = False
+    correction_reason: Note = ""
 
 
 class MethodInput(StrictInput):
@@ -265,10 +267,23 @@ def save_record(db: Session, resource: str, model, values: dict, user: User, rec
             active_indicators(db, [values["indicator_id"]], [])
     if model is MonitoringSite:
         confirmed = values.pop("confirm_evaluation_change", False)
+        correction = values.pop("correction_reason", "")
+        if previous and db.scalar(select(select(Sample.id).where(Sample.site_id == record.id).exists())):
+            if any(values[key] != previous[key] for key in ("category", "code")):
+                raise HTTPException(status_code=409, detail="点位已被样品引用，类别和编号不能修改。新位置请另建点位。")
+            if any(values[key] != previous[key] for key in ("name", "region", "water_body", "location")) and not correction:
+                raise HTTPException(status_code=409, detail="点位已有样品引用。仅纠正原点位资料时请填写纠错原因，新位置请另建点位。")
+        if correction:
+            previous["correction_reason"] = None
         if previous and record.category != values["category"] and not confirmed and (
             record.evaluation_basis or record.quality_target
         ) and (values["evaluation_basis"] or values["quality_target"]):
             raise HTTPException(status_code=409, detail="水样类别已改变，请清除原评价资料或确认已按新类别核对。")
+    else:
+        correction = ""
+    if model is MonitoringSeries and previous and any(values[key] != previous[key] for key in ("name", "notes")):
+        if db.scalar(select(select(Project.id).where(Project.series_id == record.id).exists())):
+            raise HTTPException(status_code=409, detail="系列已有项目引用，原有系列名称和说明须保留。不同业务请新增系列。")
     if model is BottleCombination:
         record.indicators = active_indicators(db, values.pop("indicator_ids"), previous.get("indicator_ids", []))
     for key, value in values.items():
@@ -276,8 +291,11 @@ def save_record(db: Session, resource: str, model, values: dict, user: User, rec
     db.add(record)
     save_changes(db, flush=True)
     result = record_view(record)
+    current = {key: value for key, value in result.items() if key != "id"}
+    if correction:
+        current["correction_reason"] = correction
     audit(db, resource, record.id, user, "create" if record_id is None else "edit", previous,
-          {key: value for key, value in result.items() if key != "id"})
+          current)
     save_changes(db)
     return result
 
@@ -320,11 +338,17 @@ def protect_deletion(db: Session, record) -> None:
     references = []
     if isinstance(record, Department):
         references = [(User.department_id, "人员资料")]
+    if isinstance(record, MonitoringSite):
+        references = [(Sample.site_id, "样品")]
+    if isinstance(record, BottleCombination):
+        references = [(Sample.bottle_id, "样品")]
+    if isinstance(record, MonitoringSeries):
+        references = [(Project.series_id, "项目")]
     if isinstance(record, Indicator):
         if record.id in DEFAULT_INDICATOR_IDS:
             raise HTTPException(status_code=409, detail="系统初始化指标用于默认配置，请使用停用。")
         references = [(MethodVersion.indicator_id, "检测方法"), (bottle_indicators.c.indicator_id, "分瓶组合"),
-                      (user_indicators.c.indicator_id, "个人常用指标")]
+                      (user_indicators.c.indicator_id, "个人常用指标"), (sample_indicators.c.indicator_id, "样品")]
     used_by = [label for column, label in references if db.scalar(select(select(column).where(column == record.id).exists()))]
     if used_by:
         raise HTTPException(status_code=409, detail=f"仍被{'、'.join(used_by)}引用。请使用停用，或先处理相关引用。")
@@ -408,6 +432,7 @@ def register_catalog(resource: str, model, create_input, edit_input, *search_fie
 
 
 register_catalog("departments", Department, NamedInput, NamedInput)
+register_catalog("series", MonitoringSeries, NamedInput, NamedInput)
 register_catalog("sites", MonitoringSite, SiteInput, SiteEdit, "code", "region")
 register_catalog("indicators", Indicator, NamedInput, NamedInput)
 register_catalog("methods", MethodVersion, MethodInput, MethodEdit, "standard_no", "version", "source")
