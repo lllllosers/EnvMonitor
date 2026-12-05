@@ -1,23 +1,24 @@
 import os
 import secrets
 import subprocess
+from contextlib import nullcontext
 from datetime import timedelta
 from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select, text
-from sqlalchemy.exc import IntegrityError, ProgrammingError
+from sqlalchemy import create_engine, event, select, text
+from sqlalchemy.exc import DBAPIError, IntegrityError, ProgrammingError
 from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from envmonitor.auth import hasher, initialize_admin, token_hash
 from envmonitor.cli import update_admin
-from envmonitor.db import DatabaseSetupError, check_database, database_engine
+from envmonitor.db import DatabaseSetupError, business_session, check_database, database_engine
 from envmonitor.main import create_app
 from envmonitor.migrate import migrate, migration_config
-from envmonitor.models import LoginSession, ProjectChange, ReferenceChange, Role, User, now
+from envmonitor.models import Indicator, LoginSession, ProjectChange, ReferenceChange, Role, User, bottle_indicators, now
 
 BASE_URL = "http://127.0.0.1"
 ORIGIN = {"Origin": BASE_URL}
@@ -69,6 +70,57 @@ def test_migration_rolls_back_and_can_be_retried(isolated_engine):
         assert connection.scalar(text("SELECT count(*) FROM projects")) == 0
     with pytest.raises(DatabaseSetupError):
         migrate(isolated_engine, "dev")
+
+
+@pytest.fixture
+def migration_lock_engine(isolated_engine):
+    migrate(isolated_engine, "test")
+
+    @event.listens_for(isolated_engine, "begin")
+    def set_lock_timeout(connection):
+        connection.exec_driver_sql("SET LOCAL lock_timeout = '750ms'")
+
+    return isolated_engine
+
+
+@pytest.mark.parametrize("rollback", [False, True], ids=["commit", "rollback"])
+def test_business_shared_lock_blocks_migrate(migration_lock_engine, rollback):
+    engine = migration_lock_engine
+    outcome = pytest.raises(RuntimeError, match="测试业务中断") if rollback else nullcontext()
+    with outcome, business_session(engine, "test") as business:
+        assert business.scalar(text("SELECT 1")) == 1
+        with pytest.raises(DBAPIError) as blocked:
+            migrate(engine, "test")
+        assert blocked.value.orig.sqlstate == "55P03"
+        assert "pg_advisory_xact_lock(" in blocked.value.statement
+        if rollback:
+            raise RuntimeError("测试业务中断")
+        business.commit()
+
+    migrate(engine, "test")
+
+
+@pytest.mark.parametrize("rollback", [False, True], ids=["commit", "rollback"])
+def test_migration_exclusive_lock_blocks_business(migration_lock_engine, monkeypatch, rollback):
+    engine = migration_lock_engine
+    upgrade = command.upgrade
+
+    def check_business_during_upgrade(config, revision):
+        with pytest.raises(DBAPIError) as blocked, business_session(engine, "test") as business:
+            business.scalar(text("SELECT 1"))
+        assert blocked.value.orig.sqlstate == "55P03"
+        assert "pg_advisory_xact_lock_shared(" in blocked.value.statement
+        if rollback:
+            raise RuntimeError("测试迁移中断")
+        upgrade(config, revision)
+
+    outcome = pytest.raises(RuntimeError, match="测试迁移中断") if rollback else nullcontext()
+    with monkeypatch.context() as patch, outcome:
+        patch.setattr(command, "upgrade", check_business_during_upgrade)
+        migrate(engine, "test")
+
+    with business_session(engine, "test") as business:
+        assert business.scalar(text("SELECT version_num FROM alembic_version")) == M1_REVISION
 
 
 def test_authentication_and_project_transactions(isolated_engine, tmp_path):
@@ -476,3 +528,83 @@ def test_reference_catalog_profile_and_atomic_import(isolated_engine, tmp_path):
                              .order_by(ReferenceChange.changed_at)).all()
         assert [change.action for change in changes] == ["create", "edit", "status"]
         assert changes[-1].changes == {"active": {"from": True, "to": False}}
+
+
+def test_bottle_templates_validate_new_associations_atomically(isolated_engine, tmp_path):
+    migrate(isolated_engine, "test")
+    password = secrets.token_urlsafe(18)
+    with Session(isolated_engine) as db:
+        initialize_admin(db, "template_admin", password)
+
+    client = TestClient(create_app(tmp_path, profile="test", engine=isolated_engine), base_url=BASE_URL)
+    assert client.post("/api/v1/auth/login", headers=ORIGIN,
+                       json={"username": "template_admin", "password": password}).status_code == 200
+    base = "/api/v1/reference"
+    indicators = {row["name"]: row["id"] for row in client.get(base + "/indicators").json()}
+    custom = client.post(base + "/bottles", headers=ORIGIN, json={
+        "name": "总磷单瓶", "notes": "虚拟自定义配置", "indicator_ids": [indicators["氨氮"]],
+    })
+    assert custom.status_code == 201
+    custom_id = custom.json()["id"]
+    assert client.patch(f"{base}/bottles/{custom_id}/status", headers=ORIGIN, json={"active": False}).status_code == 200
+
+    def catalog_snapshot():
+        with isolated_engine.connect() as connection:
+            associations = connection.execute(select(bottle_indicators).order_by(
+                bottle_indicators.c.combination_id, bottle_indicators.c.indicator_id
+            )).all()
+            audit_ids = connection.scalars(select(ReferenceChange.id).where(
+                ReferenceChange.resource == "bottles"
+            ).order_by(ReferenceChange.id)).all()
+        return client.get(base + "/bottles").json(), associations, audit_ids
+
+    def apply_templates():
+        return client.post(base + "/bottles/apply-templates", headers=ORIGIN)
+
+    # A conflict on the last template must roll back otherwise valid earlier inserts, links and audits.
+    original = catalog_snapshot()
+    label = "溶解性总固体"
+    indicator_id = UUID(indicators[label])
+    indicator_path = f"{base}/indicators/{indicator_id}"
+
+    def assert_rejected(reason):
+        response = apply_templates()
+        assert response.status_code == 409
+        detail = response.json()["detail"]
+        assert f"默认指标「{label}」{reason}" in detail
+        assert "本次未新增任何分瓶组合" in detail
+        assert "指标目录" in detail
+        assert catalog_snapshot() == original
+
+    assert client.put(indicator_path, headers=ORIGIN, json={"name": "虚拟更名指标"}).status_code == 200
+    replacement = client.post(base + "/indicators", headers=ORIGIN, json={"name": label})
+    assert replacement.status_code == 201
+    assert_rejected("已更名为「虚拟更名指标」")
+
+    with Session(isolated_engine) as db:
+        db.delete(db.get(Indicator, indicator_id))
+        db.commit()
+    assert_rejected("缺失")
+
+    with Session(isolated_engine) as db:
+        db.get(Indicator, UUID(replacement.json()["id"])).name = "虚拟同名替代项"
+        db.flush()
+        db.add(Indicator(id=indicator_id, name=label, active=False))
+        db.commit()
+    assert_rejected("已停用")
+
+    assert client.patch(indicator_path + "/status", headers=ORIGIN, json={"active": True}).status_code == 200
+    assert apply_templates().json() == {"created": 9, "skipped": 1}
+    current = client.get(base + "/bottles").json()
+    assert next(row for row in current if row["id"] == custom_id) == original[0][0]
+    new = next(row for row in current if row["name"] == f"{label}单瓶")
+    assert new["indicator_ids"] == [str(indicator_id)]
+    new_path = f"{base}/bottles/{new['id']}"
+    assert client.put(new_path, headers=ORIGIN, json={
+        "name": "虚拟已应用组合", "indicator_ids": [indicators["氨氮"]],
+    }).status_code == 200
+    assert client.patch(new_path + "/status", headers=ORIGIN, json={"active": False}).status_code == 200
+    assert client.put(indicator_path, headers=ORIGIN, json={"name": "虚拟再次更名"}).status_code == 200
+    before_retry = catalog_snapshot()
+    assert apply_templates().json() == {"created": 0, "skipped": 10}
+    assert catalog_snapshot() == before_retry

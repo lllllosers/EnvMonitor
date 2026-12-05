@@ -133,13 +133,17 @@ def audit(db: Session, resource: str, record_id: UUID, actor: User, action: str,
                                action=action, changes=jsonable_encoder(changes)))
 
 
+def lock_indicators(db: Session, ids: list[UUID]) -> list[Indicator]:
+    return list(db.scalars(select(Indicator).where(Indicator.id.in_(ids))
+                           .order_by(Indicator.id).with_for_update(read=True)))
+
+
 def active_indicators(db: Session, ids: list[UUID], previous: list[UUID]) -> list[Indicator]:
     if len(set(ids)) != len(ids):
         raise HTTPException(status_code=422, detail="同一个检测指标只能选择一次。")
     if not ids:
         return []
-    indicators = list(db.scalars(select(Indicator).where(Indicator.id.in_(ids))
-                                .order_by(Indicator.id).with_for_update(read=True)))
+    indicators = lock_indicators(db, ids)
     if len(indicators) != len(ids) or any(not item.active and item.id not in previous for item in indicators):
         raise HTTPException(status_code=422, detail="新增选择须使用仍启用的检测指标。请刷新目录后重试。")
     return indicators
@@ -339,6 +343,27 @@ BOTTLE_TEMPLATES = {
 }
 
 
+def template_indicators(db: Session, names: tuple[str, ...]) -> list[Indicator]:
+    expected = {uuid5(NAMESPACE_URL, f"envmonitor:indicator:{name}"): name for name in names}
+    indicators = {item.id: item for item in lock_indicators(db, list(expected))}
+    for indicator_id, name in expected.items():
+        item = indicators.get(indicator_id)
+        if item is None:
+            problem = "缺失"
+        elif item.name != name:
+            problem = f"已更名为「{item.name}」"
+        elif not item.active:
+            problem = "已停用"
+        else:
+            continue
+        raise HTTPException(
+            status_code=409,
+            detail=f"默认指标「{name}」{problem}，本次未新增任何分瓶组合。"
+                   "请核对指标目录中的原指标及其启用状态，或手动建立所需的分瓶组合。",
+        )
+    return list(indicators.values())
+
+
 @router.post("/reference/bottles/apply-templates", dependencies=write)
 def apply_bottle_templates(db: DbSession, user: Administrator) -> dict:
     created = 0
@@ -349,10 +374,10 @@ def apply_bottle_templates(db: DbSession, user: Administrator) -> dict:
                              .on_conflict_do_nothing().returning(BottleCombination.id))
         if inserted is None:
             continue
-        ids = [uuid5(NAMESPACE_URL, f"envmonitor:indicator:{label}") for label in indicator_names]
         record = db.get(BottleCombination, record_id)
-        record.indicators = active_indicators(db, ids, [])
-        audit(db, "bottles", record_id, user, "template", {}, {**values, "indicator_ids": sorted(ids)})
+        record.indicators = template_indicators(db, indicator_names)
+        audit(db, "bottles", record_id, user, "template", {},
+              {**values, "indicator_ids": sorted(item.id for item in record.indicators)})
         created += 1
     save_changes(db)
     return {"created": created, "skipped": len(BOTTLE_TEMPLATES) - created}
