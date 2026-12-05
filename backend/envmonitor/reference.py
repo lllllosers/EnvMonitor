@@ -315,6 +315,8 @@ def set_favorite(indicator_id: UUID, data: StatusInput, db: DbSession, user: Use
 def protect_deletion(db: Session, record) -> None:
     if isinstance(record, MethodVersion) and record.id == DEFAULT_METHOD_ID:
         raise HTTPException(status_code=409, detail="系统初始化方法保留原记录，请使用停用。")
+    if isinstance(record, BottleCombination) and record.id in BOTTLE_TEMPLATE_IDS.values():
+        raise HTTPException(status_code=409, detail="系统模板生成的分瓶组合须保留原记录，请使用停用。")
     references = []
     if isinstance(record, Department):
         references = [(User.department_id, "人员资料")]
@@ -420,6 +422,7 @@ SITE_HEADERS = {
 }
 SITE_FIELD_LABELS = {field: label for label, field in SITE_HEADERS.items()}
 REQUIRED_SITE_HEADERS = {"水样类别", "点位编号", "点位名称"}
+LEGACY_SITE_FIELDS = ("category", "code", "name", "notes")
 
 
 def preview_sites(db: Session, pasted: str) -> list[PreviewRow]:
@@ -442,12 +445,15 @@ def preview_sites(db: Session, pasted: str) -> list[PreviewRow]:
                 if (not REQUIRED_SITE_HEADERS.issubset(cells) or len(set(cells)) != len(cells)
                         or not set(cells).issubset(SITE_HEADERS)):
                     raise HTTPException(status_code=422, detail="表头须含水样类别、点位编号和点位名称。请用扩展表头模板核对列名，避免重复列。")
-                header = tuple(SITE_HEADERS[cell] for cell in cells)
+                mapped_fields = tuple(SITE_HEADERS[cell] for cell in cells)
+                # Standard legacy headers still allow an optional fourth notes cell.
+                if mapped_fields not in (LEGACY_SITE_FIELDS[:3], LEGACY_SITE_FIELDS):
+                    header = mapped_fields
                 continue
             first = False
             if len(rows) == 500:
                 raise HTTPException(status_code=422, detail="每次最多粘贴 500 行点位。")
-            fields = header or ("category", "code", "name", "notes")
+            fields = header or LEGACY_SITE_FIELDS
             row = PreviewRow(line=line, **dict(zip(fields, cells)))
             rows.append(row)
             if (header and len(cells) != len(header)) or (not header and len(cells) not in (3, 4)):
@@ -508,6 +514,7 @@ BOTTLE_TEMPLATES = {
         "总磷", "六价铬", "硫化物", "挥发酚", "氰化物", "微生物", "生化需氧量", "甲醛", "溶解性总固体",
     )},
 }
+BOTTLE_TEMPLATE_IDS = {name: uuid5(NAMESPACE_URL, f"envmonitor:bottle:{name}") for name in BOTTLE_TEMPLATES}
 
 
 def template_indicators(db: Session, names: tuple[str, ...]) -> list[Indicator]:
@@ -535,7 +542,7 @@ def template_indicators(db: Session, names: tuple[str, ...]) -> list[Indicator]:
 def apply_bottle_templates(db: DbSession, user: Administrator) -> dict:
     created = 0
     for name, indicator_names in BOTTLE_TEMPLATES.items():
-        record_id = uuid5(NAMESPACE_URL, f"envmonitor:bottle:{name}")
+        record_id = BOTTLE_TEMPLATE_IDS[name]
         values = {"name": name, "active": True, "notes": "常用分瓶配置，可按实际需要修改。"}
         inserted = db.scalar(insert(BottleCombination).values(id=record_id, **values)
                              .on_conflict_do_nothing().returning(BottleCombination.id))

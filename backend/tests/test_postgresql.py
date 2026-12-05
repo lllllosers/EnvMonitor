@@ -534,6 +534,63 @@ def test_reference_catalog_profile_and_atomic_import(isolated_engine, tmp_path):
         assert changes[-1].changes == {"active": {"from": True, "to": False}}
 
 
+
+def test_legacy_site_headers_keep_optional_notes_and_extended_headers_stay_strict(isolated_engine, tmp_path):
+    migrate(isolated_engine, "test")
+    password = secrets.token_urlsafe(18)
+    with Session(isolated_engine) as db:
+        initialize_admin(db, "site_import_admin", password)
+
+    client = TestClient(create_app(tmp_path, profile="test", engine=isolated_engine), base_url=BASE_URL)
+    assert client.post("/api/v1/auth/login", headers=ORIGIN,
+                       json={"username": "site_import_admin", "password": password}).status_code == 200
+    path = "/api/v1/reference/sites/import"
+    legacy_columns = "水样类别\t点位编号\t点位名称"
+
+    for index, header in enumerate(("", legacy_columns + "\n", legacy_columns + "\t备注\n")):
+        codes = [f"0{index}{suffix}" for suffix in range(1, 4)]
+        pasted = {"text": header + "\n".join((
+            f"地表水\t{codes[0]}\t虚拟无备注",
+            f"地表水\t{codes[1]}\t虚拟有备注\t原版备注",
+            f"地表水\t{codes[2]}\t虚拟空备注\t",
+        ))}
+        preview = client.post(path + "/preview", headers=ORIGIN, json=pasted)
+        assert preview.status_code == 200
+        rows = preview.json()
+        start = 2 if header else 1
+        assert [row["line"] for row in rows] == list(range(start, start + 3))
+        assert [row["code"] for row in rows] == codes
+        assert [row["notes"] for row in rows] == ["", "原版备注", ""]
+        assert all(row["region"] == "" and not row["errors"] for row in rows)
+        assert client.post(path, headers=ORIGIN, json=pasted).json() == {"created": 3}
+
+    sites = "/api/v1/reference/sites"
+    records = {row["code"]: row for row in client.get(sites).json()}
+    assert len(records) == 9
+    assert all(records[f"0{index}2"]["notes"] == "原版备注" for index in range(3))
+    assert all(not row["region"] for row in records.values())
+
+    extended = "点位名称\t水样类别\t点位编号\t所属地区\t备注"
+    bad_batch = {"text": extended + "\n" + "\n".join((
+        "虚拟合法行\t污水\t0100\t虚拟地区\t扩展备注",
+        "虚拟少列\t污水\t0101\t虚拟地区",
+        "虚拟多列\t污水\t0102\t虚拟地区\t扩展备注\t多余值",
+    ))}
+    preview = client.post(path + "/preview", headers=ORIGIN, json=bad_batch)
+    assert preview.status_code == 200
+    first, short, long = preview.json()
+    assert first["notes"] == "扩展备注" and first["region"] == "虚拟地区" and not first["errors"]
+    assert all(row["errors"] == ["列数须与表头一致，空列也请保留。"] for row in (short, long))
+    assert client.post(path, headers=ORIGIN, json=bad_batch).status_code == 409
+    assert client.get(sites, params={"category": "污水"}).json() == []
+
+    for invalid_header in (
+        legacy_columns + "\t未知列", legacy_columns + "\t所属地区\t所属地区", "点位编号\t点位名称\t所属地区",
+    ):
+        invalid = {"text": invalid_header + "\n污水\t0103\t虚拟无效表头\t虚拟地区"}
+        assert client.post(path + "/preview", headers=ORIGIN, json=invalid).status_code == 422
+
+
 def test_bottle_templates_validate_new_associations_atomically(isolated_engine, tmp_path):
     migrate(isolated_engine, "test")
     password = secrets.token_urlsafe(18)
@@ -604,14 +661,25 @@ def test_bottle_templates_validate_new_associations_atomically(isolated_engine, 
     new = next(row for row in current if row["name"] == f"{label}单瓶")
     assert new["indicator_ids"] == [str(indicator_id)]
     new_path = f"{base}/bottles/{new['id']}"
+    protected = client.delete(new_path, headers=ORIGIN)
+    assert protected.status_code == 409
+    assert "系统模板" in protected.json()["detail"] and "停用" in protected.json()["detail"]
     assert client.put(new_path, headers=ORIGIN, json={
         "name": "虚拟已应用组合", "indicator_ids": [indicators["氨氮"]],
     }).status_code == 200
     assert client.patch(new_path + "/status", headers=ORIGIN, json={"active": False}).status_code == 200
+    assert client.delete(new_path, headers=ORIGIN).status_code == 409
     assert client.put(indicator_path, headers=ORIGIN, json={"name": "虚拟再次更名"}).status_code == 200
     before_retry = catalog_snapshot()
     assert apply_templates().json() == {"created": 0, "skipped": 10}
     assert catalog_snapshot() == before_retry
+    retained = client.get(new_path).json()
+    assert retained["name"] == "虚拟已应用组合" and retained["active"] is False
+    # A custom combination with the original template name still has its own ID.
+    custom_path = f"{base}/bottles/{custom_id}"
+    assert client.delete(custom_path, headers=ORIGIN).status_code == 204
+    assert client.get(custom_path).status_code == 404
+    assert client.get(new_path).json() == retained
 
 
 
