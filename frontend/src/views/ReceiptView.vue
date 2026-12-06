@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
-import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ApiError, message, request } from '../api'
+import { copyText, newRequestId } from '../browser'
 import { getProject, type Project } from '../projects'
 import { checklistStates, emptySample, getSampleOptions, normalizeBottle, samplePasteHeader, samplePayload, sampleRequest,
   toLocalTime, type SampleDraft, type SampleOptions, type SamplePreview } from '../samples'
@@ -25,6 +26,7 @@ const step = ref(1)
 const day = ref<string | null>(null)
 const defaults = ref(emptySample())
 const meta = ref({ received_at: toLocalTime(new Date().toISOString()), receiver_id: '', sender: '', checklist_status: '未收到', notes: '' })
+const originalMeta = JSON.stringify(meta.value)
 const applied = ref<Common>({ sampled_on: null, received_at: meta.value.received_at, bottle_id: null, indicator_ids: [] })
 const scope = ref<'inherit' | 'all' | 'selected'>('inherit')
 const fieldsToApply = ref<CommonField[]>([])
@@ -38,6 +40,7 @@ const count = ref<number | string>(1)
 const quick = ref<HTMLInputElement>()
 const pasteText = ref('')
 const pasteOpen = ref(false)
+const copyFallback = ref('')
 const edit = ref<BottleGroup>()
 const editOpen = ref(false)
 const editDraft = ref(emptySample())
@@ -53,7 +56,7 @@ const previewError = ref('')
 const duplicateConfirmed = ref(false)
 const retryPreview = ref(0)
 const frozen = ref('')
-const requestId = crypto.randomUUID()
+const requestId = newRequestId()
 const finished = ref(false)
 const total = computed(() => groups.value.reduce((sum, group) => sum + (validCount(group.count) ? Number(group.count) : 0), 0))
 const valid = computed(() => groups.value.length > 0 && total.value <= 1000 && groups.value.every(group => validCount(group.count)))
@@ -112,14 +115,29 @@ onMounted(async () => {
     people.value = loadedPeople
   } catch (cause) { error.value = message(cause) }
 })
-onBeforeRouteLeave(async () => {
-  if (finished.value || (!groups.value.length && !code.value && !pasteText.value)) return true
+const dirtyDraft = computed(() => !finished.value && Boolean(groups.value.length || code.value || pasteText.value ||
+  day.value || defaults.value.bottle_id || defaults.value.indicator_ids.length || JSON.stringify(meta.value) !== originalMeta))
+
+async function confirmLeave() {
+  if (!dirtyDraft.value) return true
   if (busy.value || frozen.value) return false
   try {
     await ElMessageBox.confirm('离开后本批未提交清单将丢失。', '离开接收页面', { confirmButtonText: '离开', cancelButtonText: '继续接收' })
     return true
   } catch { return false }
+}
+onBeforeRouteLeave(confirmLeave)
+onBeforeRouteUpdate((to, from) => to.params.id === from.params.id || confirmLeave())
+
+function beforeUnload(event: BeforeUnloadEvent) {
+  event.preventDefault()
+  event.returnValue = ''
+}
+watch(dirtyDraft, dirty => {
+  if (dirty) window.addEventListener('beforeunload', beforeUnload)
+  else window.removeEventListener('beforeunload', beforeUnload)
 })
+onUnmounted(() => window.removeEventListener('beforeunload', beforeUnload))
 watch(exceptions, () => { page.value = 1 })
 watch(() => visible.value.length, length => { page.value = Math.min(page.value, Math.max(1, Math.ceil(length / 20))) })
 
@@ -242,8 +260,8 @@ async function paste() {
 function changesReceived(changes: Overrides, value: string) { changes.received_at = toLocalTime(value) }
 async function copyTemplate(simple: boolean) {
   const template = simple ? '瓶身编号\t瓶数' : samplePasteHeader
-  try { await navigator.clipboard.writeText(template); ElMessage.success('已复制表头') }
-  catch { pasteText.value = template + '\n' + pasteText.value }
+  if (await copyText(template)) { copyFallback.value = ''; ElMessage.success('已复制表头') }
+  else copyFallback.value = template
 }
 function adjust(group: BottleGroup, split = false) {
   if (split) {
@@ -404,6 +422,9 @@ function previewLabel(state?: SamplePreview) {
       <div v-if="pasteOpen" class="workflow-panel receipt-inset">
         <p>支持单列编号、编号加瓶数及扩展表头。空白字段继承公共信息，采样日期、点位、组合、指标及备注可填「留空」。长数字请在 Excel 中设为文本。</p>
         <textarea v-model="pasteText" aria-label="粘贴样品清单" class="entry-input" rows="4" />
+        <label v-if="copyFallback">请手动选择并复制表头
+          <textarea class="entry-input" :value="copyFallback" rows="2" readonly @focus="($event.target as HTMLTextAreaElement).select()" />
+        </label>
         <div class="reference-actions"><el-button text @click="copyTemplate(true)">复制编号瓶数表头</el-button>
           <el-button text @click="copyTemplate(false)">复制扩展表头</el-button>
           <el-button :disabled="!pasteText.trim()" :loading="busy" @click="paste">读取清单</el-button></div>

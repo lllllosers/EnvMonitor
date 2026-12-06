@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRoute } from 'vue-router'
 import { message } from '../api'
+import { readListHistory, writeListHistory } from '../listHistory'
 import { bottleLabel, taskCategories, taskRequest, taskStates, type ListResult, type TaskOptions, type TaskRow, type TaskSummary } from '../tasks'
 import TaskActionsDialog from './TaskActionsDialog.vue'
 import TaskPlanDialog from './TaskPlanDialog.vue'
@@ -14,12 +15,14 @@ const options = ref<TaskOptions>()
 const summary = ref<TaskSummary>()
 const data = ref<ListResult<TaskRow>>({ rows: [], total: 0 })
 const queryValue = (key: string) => typeof route.query[key] === 'string' ? route.query[key] as string : ''
-const filters = ref({
+const defaultFilters = {
   view: props.projectId || queryValue('sample_id') ? 'all' : 'mine', indicator_id: queryValue('indicator_id'), method_id: '',
   project_id: props.projectId ?? '', series_id: '', category: '', assignee_id: '', business_year: '',
   code: '', status: props.archived ? '已取消' : queryValue('status'), sample_id: queryValue('sample_id'),
-})
-const page = ref(1)
+}
+const previous = props.projectId ? { filters: defaultFilters, page: 1 } : readListHistory('tasks', { filters: defaultFilters, page: 1 })
+const filters = ref(previous.filters)
+const page = ref(previous.page)
 const refreshKey = ref(0)
 const selected = ref<Record<string, TaskRow>>({})
 const actionRows = ref<TaskRow[]>([])
@@ -47,6 +50,9 @@ watch(() => route.query.sample_id, () => {
 })
 watch(() => filters.value.indicator_id, () => { filters.value.method_id = '' })
 watch(filters, () => { page.value = 1; selected.value = {} }, { deep: true })
+watch([filters, page], () => {
+  if (!props.projectId && route.path === '/tasks') writeListHistory('tasks', { filters: { ...filters.value }, page: page.value })
+}, { deep: true })
 watch([filters, page, refreshKey], async (_, _old, onCleanup) => {
   const controller = new AbortController()
   onCleanup(() => controller.abort())
@@ -202,7 +208,7 @@ function formatted(value: string) {
         <tbody><tr v-for="item in data.rows" :key="item.id">
           <td data-label="选择"><input v-if="item.can_edit && !item.cancelled" type="checkbox" :checked="!!selected[item.id]"
             :aria-label="'选择 ' + item.code + ' ' + item.indicator_name" @change="tick(item, ($event.target as HTMLInputElement).checked)" /><span v-else>—</span></td>
-          <td data-label="物理瓶"><div><strong>{{ bottleLabel(item) }}</strong><small>{{ item.category || '类别待确认' }} · {{ item.sample_status }}{{ item.blind ? ' · 盲样' : '' }} · {{ item.bottle_name || '未指定组合' }}</small></div></td>
+          <td data-label="物理瓶"><div><RouterLink class="text-link" :to="{ path: '/samples', query: { sample_id: item.sample_id, project_id: item.project_id } }">{{ bottleLabel(item) }}</RouterLink><small>{{ item.category || '类别待确认' }} · {{ item.sample_status }}{{ item.blind ? ' · 盲样' : '' }} · {{ item.bottle_name || '未指定组合' }}</small></div></td>
           <td v-if="!projectId" data-label="项目"><RouterLink class="text-link" :to="'/projects/' + item.project_id">{{ item.project_name }}</RouterLink></td>
           <td data-label="检测指标">{{ item.indicator_name }}</td>
           <td data-label="方法版本"><RouterLink v-if="item.method_id && item.method_snapshot" class="text-link"

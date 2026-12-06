@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { copyText } from '../browser'
 import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { message, request } from '../api'
@@ -41,10 +42,9 @@ watch(open, (visible) => {
 })
 
 async function copyHeader() {
-  try {
-    await navigator.clipboard.writeText(header.value)
+  if (await copyText(header.value)) {
     ElMessage.success('表头已复制。')
-  } catch {
+  } else {
     showHeader.value = true
   }
 }
@@ -92,7 +92,9 @@ async function importSites() {
     <el-form label-position="top" @submit.prevent="preview">
       <p class="dialog-note">最多 500 行。三列或四列格式依次为水样类别、点位编号、点位名称、备注（可省略）。扩展格式请使用表头，保留空列。Excel 中带前导零的编号请设为文本。</p>
       <el-button class="reference-quickfill" @click="copyHeader">复制扩展表头</el-button>
-      <el-input v-if="showHeader" type="textarea" :model-value="header" readonly aria-label="扩展表头" />
+      <label v-if="showHeader">请手动选择并复制表头
+        <textarea class="entry-input" :value="header" rows="2" readonly @focus="($event.target as HTMLTextAreaElement).select()" />
+      </label>
       <el-form-item label="点位表格">
         <el-input v-model="pasted" type="textarea" :rows="5" :disabled="busy" maxlength="350000" />
       </el-form-item>

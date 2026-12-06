@@ -43,7 +43,7 @@ def same_origin(request: Request) -> None:
     # Vite preserves the browser Host when proxying, and FastAPI validates the host.
     origin = request.headers.get("origin")
     if origin != f"{request.url.scheme}://{request.headers['host']}":
-        raise HTTPException(status_code=403, detail="请求来源无效，请从本机工作台打开页面。")
+        raise HTTPException(status_code=403, detail="请求来源无效，请从 EnvMonitor 工作台打开页面。")
 
 
 def cookie_name(request: Request) -> str:
@@ -109,10 +109,13 @@ def expired_cookie(request: Request) -> Response:
 
 @router.post("/login", dependencies=[Depends(same_origin)])
 def login(data: Credentials, request: Request, response: Response, db: DbSession) -> Account:
-    user = db.scalar(select(User).where(User.username == data.username.strip()).with_for_update())
-    valid = verify_password(user.password_hash if user else dummy_hash, data.password)
-    if user is None or not valid:
-        raise HTTPException(status_code=401, detail="用户名或密码错误。")
+    username = data.username.strip()
+    source = request.client.host if request.client else "unknown"
+    with request.app.state.login_limits.attempt(source, username.casefold()):
+        user = db.scalar(select(User).where(User.username == username).with_for_update())
+        valid = verify_password(user.password_hash if user else dummy_hash, data.password)
+        if user is None or not valid:
+            raise HTTPException(status_code=401, detail="用户名或密码错误。")
 
     if hasher.check_needs_rehash(user.password_hash):
         user.password_hash = hasher.hash(data.password)

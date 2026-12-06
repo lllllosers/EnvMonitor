@@ -11,6 +11,13 @@ import './reference.css'
 import './tasks.css'
 import './workflow.css'
 
+const viewport = window.visualViewport
+function setVisibleHeight() {
+  if (viewport?.scale === 1) document.documentElement.style.setProperty('--visible-height', `${viewport.height}px`)
+}
+viewport?.addEventListener('resize', setVisibleHeight)
+setVisibleHeight()
+
 const app = createApp(App)
 const components = {
   ElButton, ElConfigProvider, ElDialog, ElDropdown, ElDropdownItem, ElDropdownMenu, ElEmpty, ElForm, ElFormItem, ElIcon,

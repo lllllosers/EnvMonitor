@@ -4,6 +4,7 @@ import { account, restoreAccount } from './api'
 import WorkspaceLayout from './components/WorkspaceLayout.vue'
 import LoginView from './views/LoginView.vue'
 import DashboardView from './views/DashboardView.vue'
+import AboutView from './views/AboutView.vue'
 import ProjectsView from './views/ProjectsView.vue'
 import ProjectDetailView from './views/ProjectDetailView.vue'
 import ReceiptView from './views/ReceiptView.vue'
@@ -17,7 +18,7 @@ import { catalogs } from './reference'
 
 export const router = createRouter({
   history: createWebHistory(),
-  scrollBehavior: () => ({ top: 0 }),
+  scrollBehavior: (to, from, saved) => saved ?? (to.path === from.path ? false : { top: 0 }),
   routes: [
     { path: '/login', component: LoginView, meta: { title: '登录' } },
     {
@@ -31,6 +32,7 @@ export const router = createRouter({
         { path: 'samples', component: SampleCatalog, meta: { title: '样品总库' } },
         { path: 'tasks', component: TaskCatalog, meta: { title: '检测任务' } },
         { path: 'profile', component: ProfileView, meta: { title: '个人资料' } },
+        { path: 'about', component: AboutView, meta: { title: '关于 EnvMonitor' } },
         { path: 'reference', redirect: '/reference/sites' },
         { path: 'methods', redirect: '/reference/methods' },
         { path: 'reference/methods/:id', component: MethodDetailView, meta: { title: '方法详情' } },

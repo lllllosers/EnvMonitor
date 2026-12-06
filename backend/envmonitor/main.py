@@ -1,9 +1,10 @@
 from contextlib import asynccontextmanager
+from mimetypes import guess_type
 from pathlib import Path
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import Engine
@@ -14,6 +15,9 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from . import auth, projects, reference, samples, tasks
 from .db import DatabaseSetupError, Profile, check_database, database_engine
 from .local_runtime import record_event
+from .login_limits import LoginLimits
+from .network import LOOPBACK, LanInterface, allowed_peer
+from .versions import Source, Versions, source_version
 
 WEB_BUILD = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 api = APIRouter(prefix="/api/v1", tags=["服务"])
@@ -46,6 +50,12 @@ def service_info() -> ServiceInfo:
     return ServiceInfo()
 
 
+@api.get('/diagnostics/version')
+def version_info(request: Request) -> dict:
+    state = request.app.state
+    return state.versions.report(state.engine, state.profile)
+
+
 api.include_router(auth.router)
 api.include_router(projects.router)
 api.include_router(reference.router)
@@ -54,9 +64,11 @@ api.include_router(tasks.router)
 
 
 def create_app(
-    web_build: Path = WEB_BUILD, *, profile: Profile = "dev", engine: Engine | None = None
+    web_build: Path = WEB_BUILD, *, profile: Profile = "dev", engine: Engine | None = None,
+    loaded: Source | None = None, lan: LanInterface | None = None,
+    dispose_engine: bool = False,
 ) -> FastAPI:
-    owns_engine = engine is None
+    owns_engine = engine is None or dispose_engine
     if engine is None:
         try:
             engine = database_engine(profile)
@@ -73,11 +85,19 @@ def create_app(
     app = FastAPI(title="EnvMonitor API", lifespan=lifespan)
     app.state.profile = profile
     app.state.engine = engine
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+    app.state.login_limits = LoginLimits()
+    versions = Versions(loaded or source_version(), web_build)
+    app.state.versions = versions
+    hosts = [LOOPBACK, 'localhost']
+    if lan:
+        hosts.append(lan.host)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts, www_redirect=False)
     app.include_router(api)
 
     @app.middleware("http")
     async def prevent_api_caching(request: Request, call_next):
+        if lan and (not request.client or not allowed_peer(request.client.host, lan)):
+            return JSONResponse({"detail": "只允许所选接口的本地子网访问。"}, status_code=403)
         try:
             response = await call_next(request)
         except Exception as exc:
@@ -116,16 +136,27 @@ def create_app(
         return JSONResponse({"detail": detail}, status_code=503)
 
     index = web_build / "index.html"
+    # Capture the served HTML at application startup. A replacement build requires restarting Web.
+    index_html = versions.files.get('index.html') if versions.served else index.read_bytes() if index.is_file() else None
     assets = web_build / "assets"
-    if assets.is_dir():
+    if versions.served:
+        @app.get('/assets/{asset:path}', include_in_schema=False)
+        def web_asset(asset: str) -> Response:
+            name = f'assets/{asset}'
+            if name not in versions.files:
+                raise HTTPException(status_code=404, detail='资源不存在')
+            mime = guess_type(name)[0] or 'application/octet-stream'
+            return Response(versions.files[name], media_type=mime, headers={'Cache-Control': 'no-cache'})
+
+    elif assets.is_dir():
         app.mount("/assets", StaticFiles(directory=assets), name="web-assets")
 
     @app.get("/{path:path}", include_in_schema=False)
-    def web_page(path: str) -> FileResponse:
+    def web_page(path: str) -> Response:
         if path.split("/", 1)[0] in {"api", "assets"}:
             raise HTTPException(status_code=404, detail="接口或资源不存在")
-        if not index.is_file():
+        if index_html is None:
             raise HTTPException(status_code=404, detail="前端尚未构建")
-        return FileResponse(index, headers={"Cache-Control": "no-cache"})
+        return Response(index_html, media_type='text/html', headers={"Cache-Control": "no-cache"})
 
     return app

@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRoute, useRouter } from 'vue-router'
 import { message, request } from '../api'
+import { readListHistory, writeListHistory } from '../listHistory'
 import type { Project } from '../projects'
 import { recordLabel, type ReferenceRecord } from '../reference'
 import { checklistStates, emptySample, getSampleOptions, samplePayload, sampleRequest, toLocalTime,
@@ -16,7 +17,11 @@ const router = useRouter()
 const emptyFilters = () => ({ search: '', project_id: '', series_id: '', business_year: '', category: '*',
   site_id: '', site_search: '', sampled_from: '', sampled_to: '', received_from: '', received_to: '',
   receipt_id: '', review: '', checklist: '', physical: props.archived ? 'all' : 'active', unlinked: false })
-const filters = ref({ ...emptyFilters(), site_id: String(route.query.site_id ?? ''), receipt_id: String(route.query.receipt_id ?? '') })
+const queryValue = (key: string) => typeof route.query[key] === 'string' ? route.query[key] : ''
+const defaults = { filters: { ...emptyFilters(), site_id: queryValue('site_id'), receipt_id: queryValue('receipt_id'), project_id: queryValue('project_id') },
+  page: 1, grouped: false, more: false }
+const previous = props.projectId ? defaults : readListHistory('samples', defaults)
+const filters = ref(previous.filters)
 const records = ref<SampleRow[]>([])
 const projects = ref<Project[]>([])
 const series = ref<ReferenceRecord[]>([])
@@ -24,11 +29,11 @@ const options = ref<SampleOptions>()
 const loading = ref(false)
 const error = ref('')
 const retry = ref(0)
-const page = ref(1)
+const page = ref(previous.page)
 const pageSize = 30
 const total = ref(0)
-const grouped = ref(false)
-const more = ref(false)
+const grouped = ref(previous.grouped)
+const more = ref(previous.more)
 const expanded = ref<{ key: string; rows: SampleRow[]; total: number; page: number }>()
 const choicesForReview = ref<string[]>([])
 const activeRow = ref<SampleRow>()
@@ -57,7 +62,34 @@ async function loadOptions() {
 
 void loadOptions()
 watch(() => route.query.site_id, (value) => { if (!props.projectId) filters.value.site_id = String(value ?? '') })
+watch(() => route.query.receipt_id, () => { filters.value.receipt_id = queryValue('receipt_id') })
+watch(() => route.query.project_id, () => { if (!props.projectId) filters.value.project_id = queryValue('project_id') })
+watch(() => route.query.sample_id, async (_, _old, onCleanup) => {
+  const id = queryValue('sample_id')
+  if (props.projectId || route.path !== '/samples' || !/^[\da-f-]{36}$/i.test(id)) return
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  activeRow.value = undefined
+  editError.value = ''
+  mode.value = 'view'
+  detailOpen.value = true
+  try {
+    activeRow.value = await request<SampleRow>('/samples/' + id, { signal: controller.signal })
+  } catch (cause) {
+    if (!controller.signal.aborted) editError.value = message(cause)
+  }
+}, { immediate: true })
+watch(detailOpen, value => {
+  if (!value && !props.projectId && route.path === '/samples' && route.query.sample_id) {
+    const { sample_id: _, ...query } = route.query
+    void router.replace({ query })
+  }
+})
 watch([filters, grouped], () => { page.value = 1; expanded.value = undefined; choicesForReview.value = [] }, { deep: true })
+watch([filters, grouped, more, page], () => {
+  if (!props.projectId && route.path === '/samples') writeListHistory('samples', { filters: { ...filters.value },
+    grouped: grouped.value, more: more.value, page: page.value })
+}, { deep: true })
 watch(() => props.archived, value => { if (value) filters.value.physical = 'all' })
 watch([filters, grouped, () => props.projectId, page, retry], async (_value, _old, onCleanup) => {
   const controller = new AbortController()
@@ -206,6 +238,7 @@ function returnToDetails() {
 
 function reset() {
   filters.value = emptyFilters()
+  if (props.projectId && route.query.receipt_id) void router.replace({ query: { tab: 'samples' } })
   if (!props.projectId && Object.keys(route.query).length) void router.replace({ path: '/samples' })
 }
 
@@ -311,7 +344,9 @@ function dateLabel(value: string) {
           <dt>样品备注</dt><dd>{{ activeRow.notes || '—' }}</dd>
           <dt>实物</dt><dd>{{ activeRow.physical_status }}{{ activeRow.cancel_reason ? ' · ' + activeRow.cancel_reason : '' }}</dd>
           <dt>资料核对</dt><dd>{{ activeRow.review_status }}<template v-if="activeRow.reviewed_at"> · {{ activeRow.reviewer_name }} · {{ dateLabel(activeRow.reviewed_at) }}</template></dd>
-          <dt>交接清单</dt><dd>{{ activeRow.checklist_status }}</dd>
+          <dt>交接清单</dt><dd>{{ activeRow.checklist_status }}
+            <RouterLink class="text-link" :to="{ path: '/projects/' + activeRow.project_id, query: { tab: 'batches', receipt_id: activeRow.receipt_id } }">查看接收批次</RouterLink></dd>
+          <template v-if="!projectId"><dt>所属项目</dt><dd><RouterLink class="text-link" :to="'/projects/' + activeRow.project_id">{{ activeRow.project_name }}</RouterLink></dd></template>
         </dl>
         <details v-if="mode === 'view' && activeRow.history?.length"><summary>历史变更</summary><ul class="workflow-list">
           <li v-for="(item, index) in activeRow.history" :key="index">{{ ({ receive: '收样', review: '人工核对', edit: '纠错', cancel: '撤销' } as Record<string, string>)[item.action] || item.action }}

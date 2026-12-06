@@ -579,15 +579,18 @@ def update_checklist(receipt_id: UUID, data: ChecklistInput, db: DbSession, acto
 
 @router.get("/projects/{project_id}/batches")
 def receipt_batches(project_id: UUID, db: DbSession, _actor: ProjectUser,
-                    offset: Annotated[int, Query(ge=0)] = 0) -> dict:
+                    offset: Annotated[int, Query(ge=0)] = 0, receipt_id: UUID | None = None) -> dict:
     find_project(db, project_id)
-    receipts = list(db.scalars(select(SampleReceipt).where(SampleReceipt.project_id == project_id)
+    conditions = [SampleReceipt.project_id == project_id]
+    if receipt_id:
+        conditions.append(SampleReceipt.id == receipt_id)
+    receipts = list(db.scalars(select(SampleReceipt).where(*conditions)
                                .order_by(SampleReceipt.received_at.desc(), SampleReceipt.id).offset(offset).limit(30)))
     counts = {key: (total, pending) for key, total, pending in db.execute(select(
         Sample.receipt_id, func.count().filter(Sample.status != "已取消"),
         func.count().filter(Sample.status != "已取消", Sample.reviewed_at.is_(None)),
     ).where(Sample.receipt_id.in_([row.id for row in receipts])).group_by(Sample.receipt_id))}
-    return {"total": db.scalar(select(func.count()).select_from(SampleReceipt).where(SampleReceipt.project_id == project_id)),
+    return {"total": db.scalar(select(func.count()).select_from(SampleReceipt).where(*conditions)),
             "rows": [{"id": row.id, "receiver_name": row.receiver_name, "received_at": row.received_at,
                       "sender": row.sender, "checklist_status": row.checklist_status,
                       "bottles": counts.get(row.id, (0, 0))[0], "pending": counts.get(row.id, (0, 0))[1]} for row in receipts]}

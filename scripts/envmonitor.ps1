@@ -9,6 +9,9 @@
     [ValidateSet('Dev', 'Test')]
     [string]$Database = 'Dev',
 
+    [string]$ValidationBuild,
+    [string]$ValidationSchema,
+
     [switch]$Integration
 )
 
@@ -22,6 +25,13 @@ $tooling = Join-Path $root '.tooling'
 $apiPort = 8765
 $webPort = 5176
 $profile = $Database.ToLowerInvariant()
+$validationOptions = @()
+if ($ValidationBuild -or $ValidationSchema) {
+    if ($Action -notin @('Serve', 'Console') -or !$ValidationBuild -or !$ValidationSchema) {
+        throw '隔离验证需要 Console 或 Serve、独立构建目录和专用 schema。'
+    }
+    $validationOptions = @('--validation-build', (Join-Path $root $ValidationBuild), '--validation-schema', $ValidationSchema)
+}
 
 function Invoke-Checked([string]$Executable, [string[]]$Arguments) {
     & $Executable @Arguments
@@ -118,10 +128,10 @@ switch ($Action) {
     'Build' {
         Invoke-Checked (Get-Command npm.cmd).Source @('--prefix', $frontend, 'run', 'build')
     }
-    'Serve' { Invoke-App @('serve', '--port', "$Port", '--require-build') }
+    'Serve' { Invoke-App (@('serve', '--port', "$Port", '--require-build') + $validationOptions) }
     'ConfigureDb' { Invoke-App @('configure') }
     'Migrate' { Invoke-App @('migrate') }
     'InitAdmin' { Invoke-App @('init-admin') }
     'ResetPassword' { Invoke-App @('reset-password') }
-    'Console' { Invoke-App @('console', '--port', "$Port") }
+    'Console' { Invoke-App (@('console', '--port', "$Port") + $validationOptions) }
 }

@@ -1,3 +1,4 @@
+import hashlib
 import os
 import secrets
 import subprocess
@@ -16,11 +17,14 @@ from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from envmonitor.auth import hasher, initialize_admin, token_hash
+from envmonitor.backup import backup_database
 from envmonitor.cli import update_admin
 from envmonitor.db import DatabaseSetupError, business_session, check_database, database_engine
 from envmonitor.main import create_app
 from envmonitor.migrate import migrate, migration_config
 from envmonitor.models import Indicator, LoginSession, ProjectChange, ReferenceChange, Role, User, bottle_indicators, now
+from envmonitor.login_limits import LoginLimits
+from envmonitor.versions import Versions
 
 BASE_URL = "http://127.0.0.1"
 ORIGIN = {"Origin": BASE_URL}
@@ -62,6 +66,96 @@ def run_backup_tool(engine, tool, *options):
     target = ["--host", "127.0.0.1", "--port", "5432", "--username", "envmonitor_test", "--no-password"]
     result = subprocess.run([tool, *target, *options], env=env, capture_output=True, timeout=45, check=False)
     assert result.returncode == 0, f"{tool} failed with exit code {result.returncode}"
+
+
+def test_console_backup_is_verified_restorable_and_excludes_migration(isolated_engine, tmp_path, monkeypatch):
+    from envmonitor import backup as backup_module
+    from envmonitor.db import MIGRATION_LOCK
+
+    migrate(isolated_engine, 'test')
+    with isolated_engine.connect() as connection:
+        schema = connection.scalar(text('SELECT current_schema()'))
+    with Session(isolated_engine) as db:
+        initialize_admin(db, 'virtual_m1e_backup', 'virtual-backup-password')
+
+    with isolated_engine.begin() as migration:
+        migration.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': MIGRATION_LOCK})
+        with pytest.raises(RuntimeError, match='正在迁移'):
+            backup_database(isolated_engine, 'test', tmp_path, test_schema=schema)
+    assert list(tmp_path.iterdir()) == []
+
+    result = backup_database(isolated_engine, 'test', tmp_path, test_schema=schema)
+    checksum = result.path.with_suffix('.dump.sha256')
+    assert checksum.read_text().split()[0] == hashlib.sha256(result.path.read_bytes()).hexdigest() == result.sha256
+    assert result.size == result.path.stat().st_size
+    assert M1_REVISION in result.path.name
+
+    with isolated_engine.begin() as connection:
+        # Restore only into the existing fixture's disposable, exclusively owned schema.
+        connection.execute(DropSchema(schema, cascade=True))
+    run_backup_tool(isolated_engine, 'pg_restore', '--single-transaction', '--exit-on-error',
+                    '--dbname', 'envmonitor_test', str(result.path))
+    with isolated_engine.connect() as connection:
+        assert connection.scalar(text('SELECT version_num FROM alembic_version')) == M1_REVISION
+        assert connection.scalar(text('SELECT username FROM app_users')) == 'virtual_m1e_backup'
+
+    def fail_dump(*_):
+        raise RuntimeError('虚拟备份故障')
+
+    monkeypatch.setattr(backup_module, 'backup_tool', fail_dump)
+    with pytest.raises(RuntimeError, match='虚拟备份故障'):
+        backup_database(isolated_engine, 'test', tmp_path, test_schema=schema)
+    assert set(tmp_path.iterdir()) == {result.path, checksum}
+
+
+def test_lan_login_cooldown_and_invalid_cookie(isolated_engine, tmp_path):
+    from ipaddress import IPv4Interface
+    from envmonitor.network import LanInterface
+
+    migrate(isolated_engine, 'test')
+    with Session(isolated_engine) as db:
+        initialize_admin(db, 'virtual_m1e_admin', 'virtual-admin-password')
+    lan = LanInterface(7, 'WLAN', IPv4Interface('192.168.10.5/24'))
+    base = 'http://192.168.10.5:8089'
+    now_value = [0]
+    app = create_app(tmp_path, profile='test', engine=isolated_engine, lan=lan)
+    app.state.login_limits = LoginLimits(clock=lambda: now_value[0])
+    with TestClient(app, base_url=base, client=('192.168.10.12', 9000)) as browser:
+        def login(name, password):
+            return browser.post('/api/v1/auth/login', headers={'Origin': base, 'X-Forwarded-For': '203.0.113.9'},
+                                json={'username': name, 'password': password})
+
+        for name in ('virtual_m1e_admin', 'unknown'):
+            for _ in range(6):
+                response = login(name, 'wrong-password')
+                assert response.status_code == 401 and response.json()['detail'] == '用户名或密码错误。'
+        blocked = login('virtual_m1e_admin', 'virtual-admin-password')
+        assert blocked.status_code == 429 and blocked.headers['Retry-After'] == '60'
+        now_value[0] += 60
+        success = login('virtual_m1e_admin', 'virtual-admin-password')
+        assert success.status_code == 200
+        assert 'httponly' in success.headers['Set-Cookie'].lower() and 'samesite=strict' in success.headers['Set-Cookie'].lower()
+        assert browser.get('/api/v1/auth/me').status_code == 200
+        assert browser.post('/api/v1/auth/logout', headers={'Origin': base}).status_code == 204
+        browser.cookies.set(COOKIE, 'virtual-invalid-cookie')
+        assert browser.get('/api/v1/auth/me').status_code == 401
+
+
+def test_version_report_distinguishes_older_database_and_loaded_source(isolated_engine, tmp_path, monkeypatch):
+    from envmonitor.versions import Source
+
+    with isolated_engine.begin() as connection:
+        config = migration_config()
+        config.attributes['connection'] = connection
+        command.upgrade(config, PRE_M1D)
+    versions = Versions(Source('loaded', False, 'old-backend', 'old-front'), tmp_path)
+    monkeypatch.setattr('envmonitor.versions.source_version', lambda: Source('local', True, 'new-backend', 'new-front'))
+    report = versions.report(isolated_engine, 'test')
+    assert report['backend']['commit'] == 'loaded' and report['workspace']['commit'] == 'local'
+    assert report['database']['current'] == [PRE_M1D] and report['database']['required'] == [M1_REVISION]
+    assert {'source_update', 'rebuild_frontend', 'migrate_database', 'database_incompatible', 'unknown'} <= set(report['states'])
+    migrate(isolated_engine, 'test')
+    assert versions.report(isolated_engine, 'test')['database']['state'] == 'ok'
 
 
 @pytest.fixture
@@ -1110,6 +1204,11 @@ def test_sample_receipts_recognition_history_and_protection(isolated_engine, tmp
         "request_id": str(uuid4()), "confirm_duplicates": True, "samples": [sample],
     }))
     assert cross["receipt_id"]
+    batches_path = base + "/samples" + project_path + "/batches"
+    assert lab.get(batches_path).json()["total"] == 2
+    matching_batch = lab.get(batches_path, params={"receipt_id": result["receipt_id"]}).json()
+    assert matching_batch["total"] == 1 and matching_batch["rows"][0]["id"] == result["receipt_id"]
+    assert lab.get(batches_path, params={"receipt_id": cross["receipt_id"]}).json() == {"total": 0, "rows": []}
     assert "其他项目" in preview(project["id"], sample["original_code"])[0]["duplicates"][-1]
     assert lab.get(base + "/samples", params={"site_id": river["id"]}).json()["total"] == 3
     assert lab.get(base + "/samples", params={"site_id": river["id"], "series_id": series["id"], "business_year": 2027}).json()["total"] == 1

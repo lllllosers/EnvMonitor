@@ -7,7 +7,7 @@ defineProps<{ rows: Project[]; emptyText: string }>()
 </script>
 
 <template>
-  <el-table :data="rows" row-key="id" class="project-table">
+  <el-table :data="rows" row-key="id" class="project-table project-desktop-table">
     <el-table-column label="项目名称" min-width="220">
       <template #default="{ row }">
         <RouterLink class="table-project" :to="`/projects/${row.id}`">
@@ -36,4 +36,14 @@ defineProps<{ rows: Project[]; emptyText: string }>()
     </el-table-column>
     <template #empty><el-empty :description="emptyText" :image-size="70" /></template>
   </el-table>
+  <div class="project-phone-list">
+    <ul v-if="rows.length" class="workflow-list">
+      <li v-for="row in rows" :key="row.id" class="project-phone-row">
+        <RouterLink class="table-project" :to="`/projects/${row.id}`">{{ row.name }}</RouterLink>
+        <span class="status-pill" :class="statusStyles[(row.revoked_at ? '已归档' : row.status) as ProjectStatus]">{{ row.revoked_at ? '已撤销' : row.status }}</span>
+        <small>{{ [row.series_name, periodLabel(row), formatDate(row.created_at)].filter(Boolean).join(' · ') }}</small>
+      </li>
+    </ul>
+    <el-empty v-else :description="emptyText" :image-size="60" />
+  </div>
 </template>

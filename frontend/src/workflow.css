@@ -26,9 +26,22 @@
 .entry-count { max-width: 85px; }
 .receipt-actions { position: sticky; bottom: 0; z-index: 2; background: #fff; padding: 9px 0; border-top: 1px solid var(--line); }
 .task-plan-bottle { padding: 5px 0; border-bottom: 1px solid var(--line); }
+.project-phone-list { display: none; }
 @media (max-width: 570px) {
   .workflow-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .receipt-entry-row { grid-template-columns: minmax(0, 2fr) minmax(65px, 1fr); }
   .receipt-steps { font-size: .83rem; gap: 2px; }
   .receipt-steps li { padding: 5px 4px; }
+  .receipt-actions { padding-bottom: max(8px, env(safe-area-inset-bottom)); }
+  .receipt-entry-row > label, .workflow-filters > label { min-width: 0; }
+}
+
+@media (max-width: 720px) {
+  .project-desktop-table { display: none; }
+  .project-phone-list { display: block; padding: 7px; }
+  .project-phone-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 3px 8px; }
+  .project-phone-row .table-project { min-height: 44px; }
+  .project-phone-row small { grid-column: 1 / -1; color: var(--muted); }
+  .receipt-workspace:has(:is(input, textarea):focus) .receipt-actions { position: static; }
+  .directory-toggle { min-height: 44px; }
 }

@@ -62,6 +62,14 @@ REVOKE CONNECT ON DATABASE envmonitor_dev, envmonitor_test FROM PUBLIC;
 
 控制台的「检查数据库」会显示配置、连接、初始化和迁移版本状态。「查看运行日志」可打开近期运行记录并复制或导出。日志在 Git 忽略的 `runtime/` 中轮换，保留当前文件和上一份文件，每份最多 256 KiB。
 
+### 手机访问与运行版本
+
+控制台默认「仅本机访问」。在受控网络体验虚拟数据时，选择「局域网访问」，核对实际网卡，再点击「应用模式」。切换时会提示重启。启动后仍可从本机访问。手机连接同一受控网络后，可打开控制台显示的局域网地址或扫描仅含地址的二维码。网卡断开或地址失效时，控制台恢复本机访问。
+
+**局域网 HTTP 未加密。** 用户名、密码、会话和资料可能被同网络其他设备读取。当前仅用于受控网络的虚拟数据体验。正式使用真实资料前需确定可信 HTTPS 或其他加密访问方式。Windows 防火墙阻断时，由有权限的人员为 Web TCP 端口设置专用网络、本地子网范围的入站规则。PostgreSQL 5432 无需开放。
+
+「检查本地更新」和网页用户菜单中的「关于 EnvMonitor」分别显示已加载的后端、实际提供的前端、本地源码及数据库版本。带未提交修改的版本会明确标记。
+
 若本机会话限制脚本执行，可使用 `powershell -ExecutionPolicy Bypass -File .\scripts\envmonitor.ps1 Dev`，对其他操作替换末尾命令即可。
 
 ## 个人资料和基础资料
@@ -101,22 +109,31 @@ REVOKE CONNECT ON DATABASE envmonitor_dev, envmonitor_test FROM PUBLIC;
 稳定体验服务使用 `frontend/dist`。同时开发时使用独立输出，保留稳定服务的源码进程和前端资源。可在仓库根目录构建到 Git 忽略的运行目录。
 
 ```powershell
-npm.cmd --prefix frontend run build -- --outDir ../runtime/ui05-verify/dist
+npm.cmd --prefix frontend run build -- --outDir ../runtime/m1e-verify/dist --emptyOutDir
 ```
 
-浏览器验证使用独立回环端口和 `envmonitor_test` 临时 schema，向现有 `create_app` 传入独立静态目录和测试连接。开发库升级等待负责人放行，期间仍可使用已启动的稳定代码。
+浏览器验证使用独立构建和 `envmonitor_test` 临时 schema。可运行隔离控制台验证回环和受控局域网。验证实例各自使用独立的实例锁。`$envMonitorValidationSchema` 为预先在测试库建立并迁移的 schema 名，由 `m1e_` 加 32 位小写十六进制字符组成。
+
+```powershell
+.\scripts\envmonitor.ps1 Console -Database Test -Port 18088 -ValidationBuild runtime/m1e-verify/dist -ValidationSchema $envMonitorValidationSchema
+```
 
 ## 迁移与恢复
 
-M1-D1 本机体验使用 `20261205_05`。部署与验收状态见[项目状态](docs/PROJECT.md#m1-当前工作)。以后获准迁移时，先停止 EnvMonitor Web 服务及控制台，再核对目标和备份位置。备份应保存在 Git 工作区外，以下备份命令会提示输入专用数据库密码。
+M1-D1 稳定体验使用 `20261205_05`。M1-E 控制台及局域网能力当前用于隔离验证。部署状态见[项目状态](docs/PROJECT.md#m1-当前工作)。
+
+「备份数据库」复用本机专用凭据，使用 PostgreSQL 17 在 Web 运行期间创建并验证归档。开发库归档和 `.dump.sha256` 保存到 `%LOCALAPPDATA%\EnvMonitor\Backups`，测试库使用其 `Test` 子目录。「打开备份目录」可定位文件。
+
+已放行版本的更新步骤为停止旧 Web，必要时备份，再**完整退出旧控制台**。核准迁移后执行 `Migrate -Database Dev`，随后执行 `Build`，重新打开 `Console -Database Dev` 并启动。在控制台或网页核对运行后端、前端和数据库版本后再使用工作台。控制台内的「重启服务」继续使用原 Python 进程。
+
+仍在使用旧控制台时可通过下列命令备份。选择工作区外的新文件路径。命令会提示输入专用数据库密码。
 
 ```powershell
 $envMonitorBackupFile = Read-Host '输入工作区外的备份文件完整路径'
 pg_dump -h 127.0.0.1 -p 5432 -U envmonitor_dev -W -Fc -f $envMonitorBackupFile envmonitor_dev
 pg_restore -l $envMonitorBackupFile
-.\scripts\envmonitor.ps1 Migrate -Database Dev
-.\scripts\envmonitor.ps1 Build
-.\scripts\envmonitor.ps1 Serve -Database Dev
+pg_restore --exit-on-error --file=NUL $envMonitorBackupFile
+Get-FileHash -Algorithm SHA256 $envMonitorBackupFile
 ```
 
 确认每个命令成功后再继续。若事务内的迁移失败，先核对数据库健康状态及迁移记录，解决问题后重试。若需要回到迁移前数据，由负责人准备经授权的空白恢复目标及专用账号。以下命令用于恢复演练，成功后核对版本、用户、项目及审计。实际切换由负责人另行放行，应用源码应与恢复的数据库版本匹配，目标仍须满足专用库及账号检查。

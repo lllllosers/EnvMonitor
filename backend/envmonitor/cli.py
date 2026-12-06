@@ -67,21 +67,30 @@ def main() -> int:
     parser.add_argument("--profile", choices=["dev", "test"], default="dev")
     parser.add_argument("--port", type=int, default=8088)
     parser.add_argument("--require-build", action="store_true")
+    parser.add_argument('--validation-build', type=Path)
+    parser.add_argument('--validation-schema')
     args = parser.parse_args()
     try:
+        validation = None
+        if args.validation_build is not None or args.validation_schema is not None:
+            from .runtime import Validation
+
+            if args.action not in ('serve', 'console'):
+                raise ValueError('隔离验证选项仅适用于 Console 和 Serve。')
+            validation = Validation.from_options(args.profile, args.port, args.validation_build, args.validation_schema)
         if args.action == "configure":
             configure(args.profile)
         elif args.action == "serve":
             from .runtime import address, check_build, make_server, run_server
 
-            if args.require_build:
-                check_build()
+            if args.require_build or validation:
+                check_build(validation)
             print(f"EnvMonitor 请求启动 {address(args.port)}，按 Ctrl+C 停止。", flush=True)
-            run_server(make_server(args.profile), args.profile, args.port)
+            run_server(make_server(args.profile, validation=validation), args.profile, args.port, validation=validation)
         elif args.action == "console":
             from .console import launch
 
-            launch(args.profile, args.port)
+            launch(args.profile, args.port, validation=validation)
         else:
             engine = database_engine(args.profile)
             try:

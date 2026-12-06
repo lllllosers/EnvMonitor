@@ -5,14 +5,18 @@ import { ElMessage } from 'element-plus'
 import ProjectFormDialog from '../components/ProjectFormDialog.vue'
 import ProjectTable from '../components/ProjectTable.vue'
 import { message, request } from '../api'
+import { readListHistory, writeListHistory } from '../listHistory'
 import { businessTypes, copyProjectSettings, createProject, getProject, listProjects, months, projectStatuses, quarters,
   type Project, type ProjectInput, type ProjectStatus } from '../projects'
 import { recordLabel, type ReferenceRecord } from '../reference'
 
 const route = useRoute()
 const router = useRouter()
-const search = ref('')
-const status = ref<ProjectStatus | 'all'>('all')
+const previous = readListHistory('projects', { search: '', status: 'all' as ProjectStatus | 'all', directory: true,
+  more: false, history: false, filters: { business_year: '', series_id: '', period_month: '', period_quarter: '', business_type: '' },
+  years: [] as (number | null)[], classes: [] as string[] })
+const search = ref(previous.search)
+const status = ref(previous.status)
 const rows = ref<Project[]>([])
 const loading = ref(true)
 const listError = ref('')
@@ -21,13 +25,13 @@ const dialog = ref(false)
 const saving = ref(false)
 const formError = ref('')
 const initial = ref<ProjectInput>()
-const directory = ref(true)
-const more = ref(false)
-const history = ref(false)
-const filters = reactive({ business_year: '', series_id: '', period_month: '', period_quarter: '', business_type: '' })
+const directory = ref(previous.directory)
+const more = ref(previous.more)
+const history = ref(previous.history)
+const filters = reactive(previous.filters)
 const series = ref<ReferenceRecord[]>([])
-const openYears = ref<Set<number | null>>(new Set())
-const openClasses = ref<Set<string>>(new Set())
+const openYears = ref(new Set(previous.years))
+const openClasses = ref(new Set(previous.classes))
 const preferredClass = typeof route.query.focus === 'string' ? route.query.focus : ''
 const grouped = computed(() => {
   const years = new Map<number | null, Map<string, { id: string; label: string; rows: Project[] }>>()
@@ -44,7 +48,13 @@ const grouped = computed(() => {
     year, categories: [...categories.values()].sort((a, b) => a.label.localeCompare(b.label, 'zh-CN')),
   })).sort((a, b) => (b.year ?? 0) - (a.year ?? 0))
 })
-let directoryOpened = false
+let directoryOpened = previous.years.length > 0
+
+watch([search, status, directory, more, history, filters, openYears, openClasses], () => {
+  if (route.path !== '/projects') return
+  writeListHistory('projects', { search: search.value, status: status.value, directory: directory.value,
+    more: more.value, history: history.value, filters: { ...filters }, years: [...openYears.value], classes: [...openClasses.value] })
+}, { deep: true })
 
 request<ReferenceRecord[]>('/reference/series').then(data => { series.value = data }).catch(cause => { listError.value = message(cause) })
 watch([search, status, retry, filters, history], (_value, _, onCleanup) => {

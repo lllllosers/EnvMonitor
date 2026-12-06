@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { Back, Collection, Document, EditPen, List, Operation, Tickets } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { message, request } from '../api'
 import ProjectFormDialog from '../components/ProjectFormDialog.vue'
 import SampleCatalog from '../components/SampleCatalog.vue'
@@ -12,6 +12,7 @@ import { formatDate, getProject, periodLabel, projectStatuses, statusStyles, upd
 import type { Project, ProjectInput, ProjectStatus } from '../projects'
 
 const route = useRoute()
+const router = useRouter()
 const project = ref<Project>()
 const status = ref<ProjectStatus>('进行中')
 const loading = ref(true)
@@ -38,12 +39,26 @@ const tabs = [
   { title: '检测结果', icon: Tickets, description: '检测结果将在实验业务阶段开放。' },
   { title: '项目资料', icon: Document, description: '项目资料管理待开发。' },
 ]
-const activeTab = ref(tabs[0].title)
+const tabQueries = { 样品: 'samples', 接收批次: 'batches', 检测任务: 'tasks', 实验记录: 'experiments', 检测结果: 'results', 项目资料: 'files' }
+const activeTab = computed({
+  get: () => tabs.find(tab => tabQueries[tab.title as keyof typeof tabQueries] === route.query.tab)?.title ?? tabs[0].title,
+  set: (title: string) => {
+    if (title === activeTab.value) return
+    void router.replace({ query: { tab: tabQueries[title as keyof typeof tabQueries] } })
+  },
+})
+
+function backToProjects(event: MouseEvent) {
+  const previous = window.history.state?.back
+  if (typeof previous === 'string' && /^\/projects(?:\?|$)/.test(previous) && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+    event.preventDefault()
+    router.back()
+  }
+}
 
 watch([() => route.params.id, retry], async ([id], _old, onCleanup) => {
   const controller = new AbortController()
   onCleanup(() => controller.abort())
-  activeTab.value = tabs[0].title
   project.value = undefined
   loading.value = true
   error.value = ''
@@ -146,8 +161,10 @@ async function saveStatus() {
 </script>
 
 <template>
-  <RouterLink class="back-link text-link" :to="{ path: '/projects', query: { focus: project?.series_id ?? undefined } }">
-    <el-icon :size="15"><Back /></el-icon>返回项目列表
+  <RouterLink v-slot="{ href, navigate }" :to="{ path: '/projects', query: { focus: project?.series_id ?? undefined } }" custom>
+    <a class="back-link text-link" :href="href" @click="backToProjects($event); !$event.defaultPrevented && navigate($event)">
+      <el-icon :size="15"><Back /></el-icon>返回项目列表
+    </a>
   </RouterLink>
   <template v-if="project">
     <div class="page-heading detail-heading">

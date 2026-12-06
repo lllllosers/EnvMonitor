@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { newRequestId } from '../browser'
 import { computed, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { account, ApiError, message } from '../api'
 import {
   bottleLabel, matchingMethods, methodLabel, methodNeedsReview, taskRequest,
@@ -59,11 +61,26 @@ const batchMethods = computed(() => props.options.methods.filter(method => metho
     matchingMethods([method], row.indicator_id, selected.value[row.sample_id]?.category ?? '').length > 0)))
 const newTotal = computed(() => result.value.filter(row => row.state === 'new').length)
 
+async function confirmDiscard() {
+  if (!open.value) return true
+  if (busy.value || frozen.value) return false
+  if (!samples.value.length && !additions.value.length) return true
+  try {
+    await ElMessageBox.confirm('离开后未提交的任务安排将丢失。', '离开任务安排',
+      { confirmButtonText: '离开', cancelButtonText: '继续安排' })
+    return true
+  } catch { return false }
+}
+
+onBeforeRouteLeave(confirmDiscard)
+onBeforeRouteUpdate(confirmDiscard)
+async function closePlan(done: () => void) { if (await confirmDiscard()) done() }
+
 watch(open, visible => {
   if (!visible) return
   step.value = 1
   frozen.value = undefined
-  requestId.value = crypto.randomUUID()
+  requestId.value = newRequestId()
   code.value = additionalReason.value = batchAssignee.value = batchMethod.value = batchIndicator.value = ''
   bottleFilter.value = ''
   page.value = 1
@@ -206,7 +223,7 @@ async function generate() {
 
 <template>
   <el-dialog v-model="open" title="安排检测任务" class="task-plan-dialog" :close-on-click-modal="false"
-    :show-close="!busy && !frozen" :close-on-press-escape="!busy && !frozen">
+    :before-close="closePlan" :show-close="!busy && !frozen" :close-on-press-escape="!busy && !frozen">
     <fieldset class="task-fieldset" :disabled="busy || !!frozen">
       <template v-if="step === 1">
         <div class="task-fields">
