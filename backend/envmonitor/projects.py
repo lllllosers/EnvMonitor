@@ -10,13 +10,14 @@ from sqlalchemy.orm import Session, selectinload
 
 from .auth import ProjectUser, same_origin
 from .db import DbSession
-from .models import MonitoringSeries, Project, ProjectChange, ProjectStatus, Sample, User, now
+from .models import DetectionTask, MonitoringSeries, PersonalTaskScope, Project, ProjectChange, ProjectStatus, Role, Sample, SampleReceipt, User, now
 
 router = APIRouter(prefix="/projects", tags=["项目"])
 mutation = [Depends(same_origin)]
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 Description = Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)]
 Short = Annotated[str, StringConstraints(strip_whitespace=True, max_length=160)]
+RevokeReason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500, pattern=r"^[^\x00]*$")]
 BusinessType = Literal["", "例行监测", "委托监测", "采测分离", "其他"]
 PeriodType = Literal["", "月度", "季度", "其他"]
 
@@ -49,6 +50,11 @@ class StatusInput(BaseModel):
     status: ProjectStatus
 
 
+class RevokeInput(BaseModel):
+    reason: RevokeReason
+    confirmed: Literal[True]
+
+
 class ProjectView(ProjectInput):
     model_config = ConfigDict(from_attributes=True)
 
@@ -59,6 +65,8 @@ class ProjectView(ProjectInput):
     created_by: UUID
     updated_by: UUID
     series_name: str = ""
+    revoked_at: datetime | None = None
+    revoke_reason: str = ""
 
 
 class Overview(BaseModel):
@@ -69,6 +77,10 @@ class Overview(BaseModel):
 class ProjectDetail(ProjectView):
     received_count: int
     pending_count: int
+    task_count: int
+    my_task_count: int
+    checklist_counts: dict[str, int]
+    can_revoke: bool
 
 
 def project_view(project: Project) -> ProjectView:
@@ -81,14 +93,16 @@ def validate_series(db: Session, series_id: UUID | None) -> None:
     if series_id is not None:
         series = db.get(MonitoringSeries, series_id, with_for_update={"read": True})
         if series is None or not series.active:
-            raise HTTPException(status_code=422, detail="请选择已启用的监测系列。")
+            raise HTTPException(status_code=422, detail="请选择已启用的项目分类。")
 
 
-def find_project(db: Session, project_id: UUID, *, lock: bool = False) -> Project:
+def find_project(db: Session, project_id: UUID, *, lock: bool = False, allow_revoked: bool = False) -> Project:
     stmt = select(Project).where(Project.id == project_id)
     project = db.scalar(stmt.with_for_update() if lock else stmt)
     if project is None:
         raise HTTPException(status_code=404, detail="项目不存在。")
+    if lock and project.revoked_at and not allow_revoked:
+        raise HTTPException(status_code=409, detail="项目已撤销，仅可查询历史资料。")
     return project
 
 
@@ -114,8 +128,11 @@ def list_projects(
     period_month: Annotated[int | None, Query(ge=1, le=12)] = None,
     period_quarter: Annotated[int | None, Query(ge=1, le=4)] = None,
     business_type: BusinessType | None = None,
+    revoked: bool = False,
 ) -> list[ProjectView]:
-    stmt = select(Project).options(selectinload(Project.series)).order_by(Project.created_at.desc(), Project.id)
+    stmt = (select(Project).options(selectinload(Project.series))
+            .where(Project.revoked_at.is_not(None) if revoked else Project.revoked_at.is_(None))
+            .order_by(Project.created_at.desc(), Project.id))
     if search.strip():
         stmt = stmt.where(Project.name.icontains(search.strip(), autoescape=True))
     if status is not None:
@@ -130,8 +147,10 @@ def list_projects(
 
 @router.get("/overview")
 def project_overview(db: DbSession, _user: ProjectUser) -> Overview:
-    active = db.scalar(select(func.count()).select_from(Project).where(Project.status == ProjectStatus.ACTIVE))
-    recent = db.scalars(select(Project).options(selectinload(Project.series)).order_by(Project.created_at.desc(), Project.id).limit(5))
+    active = db.scalar(select(func.count()).select_from(Project).where(
+        Project.status == ProjectStatus.ACTIVE, Project.revoked_at.is_(None)))
+    recent = db.scalars(select(Project).options(selectinload(Project.series)).where(Project.revoked_at.is_(None))
+                        .order_by(Project.created_at.desc(), Project.id).limit(5))
     return Overview(active_count=active, recent=[project_view(project) for project in recent])
 
 
@@ -147,12 +166,59 @@ def create_project(data: ProjectInput, db: DbSession, user: ProjectUser) -> Proj
 
 
 @router.get("/{project_id}")
-def get_project(project_id: UUID, db: DbSession, _user: ProjectUser) -> ProjectDetail:
+def get_project(project_id: UUID, db: DbSession, actor: ProjectUser) -> ProjectDetail:
     project = project_view(find_project(db, project_id))
     received, pending = db.execute(select(
-        func.count().filter(Sample.status != "已取消"), func.count().filter(Sample.status == "待核对"),
+        func.count().filter(Sample.status != "已取消"),
+        func.count().filter(Sample.status != "已取消", Sample.reviewed_at.is_(None)),
     ).where(Sample.project_id == project_id)).one()
-    return ProjectDetail(**project.model_dump(), received_count=received, pending_count=pending)
+    tasks, mine = db.execute(select(func.count(), func.count().filter(DetectionTask.assignee_id == actor.id))
+                            .join(Sample, Sample.id == DetectionTask.sample_id)
+                            .where(Sample.project_id == project_id, DetectionTask.cancelled.is_(False))).one()
+    checklists = dict(db.execute(select(SampleReceipt.checklist_status, func.count()).where(
+        SampleReceipt.project_id == project_id).group_by(SampleReceipt.checklist_status)).tuples().all())
+    return ProjectDetail(**project.model_dump(), received_count=received, pending_count=pending,
+                         task_count=tasks, my_task_count=mine, checklist_counts=checklists,
+                         can_revoke=not project.revoked_at and (actor.role == Role.ADMIN or project.created_by == actor.id))
+
+
+def revoke_impact(db: Session, project_id: UUID) -> dict:
+    sample_count, cancelled_samples = db.execute(select(func.count(), func.count().filter(Sample.status == "已取消"))
+                                                .where(Sample.project_id == project_id)).one()
+    tasks, cancelled_tasks = db.execute(select(func.count(), func.count().filter(DetectionTask.cancelled))
+                                        .join(Sample, Sample.id == DetectionTask.sample_id)
+                                        .where(Sample.project_id == project_id)).one()
+    return {"samples": sample_count, "cancelled_samples": cancelled_samples,
+            "tasks": tasks, "cancelled_tasks": cancelled_tasks,
+            "receipts": db.scalar(select(func.count()).select_from(SampleReceipt).where(SampleReceipt.project_id == project_id)),
+            "scopes": db.scalar(select(func.count()).select_from(PersonalTaskScope).where(PersonalTaskScope.project_id == project_id)),
+            "allowed": sample_count == cancelled_samples and tasks == cancelled_tasks}
+
+
+def check_revoker(project: Project, actor: User) -> None:
+    if actor.role != Role.ADMIN and project.created_by != actor.id:
+        raise HTTPException(status_code=403, detail="仅管理员或项目创建者可撤销项目。")
+
+
+@router.get("/{project_id}/revoke")
+def preview_revoke(project_id: UUID, db: DbSession, actor: ProjectUser) -> dict:
+    project = find_project(db, project_id)
+    check_revoker(project, actor)
+    return revoke_impact(db, project.id)
+
+
+@router.post("/{project_id}/revoke", dependencies=mutation)
+def revoke_project(project_id: UUID, data: RevokeInput, db: DbSession, actor: ProjectUser) -> ProjectView:
+    project = find_project(db, project_id, lock=True)
+    check_revoker(project, actor)
+    impact = revoke_impact(db, project_id)
+    if not impact["allowed"]:
+        raise HTTPException(status_code=409, detail="仍有有效样品或检测任务，请先在各自页面处理后再撤销项目。")
+    project.revoked_at, project.revoked_by, project.revoke_reason = now(), actor.id, data.reason
+    return change_project(db, project, actor, "revoke", {
+        "revoked_at": {"from": None, "to": project.revoked_at},
+        "revoke_reason": {"from": "", "to": data.reason}, "impact": impact,
+    })
 
 
 @router.put("/{project_id}", dependencies=mutation)

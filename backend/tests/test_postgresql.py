@@ -4,6 +4,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import timedelta
+from time import perf_counter
 from uuid import UUID, uuid4
 
 import pytest
@@ -24,7 +25,7 @@ from envmonitor.models import Indicator, LoginSession, ProjectChange, ReferenceC
 BASE_URL = "http://127.0.0.1"
 ORIGIN = {"Origin": BASE_URL}
 COOKIE = "envmonitor_test_session"
-M1_REVISION = "20261205_04"
+M1_REVISION = "20261205_05"
 PRE_UI03 = "20261205_01"
 PRE_M1D = "20261205_03"
 
@@ -90,6 +91,10 @@ def m1d(isolated_engine, tmp_path):
 
 
 def task_call(client, method, path, body=None, expected=200):
+    if method == "POST" and path.startswith("/tasks/projects/") and path.endswith("/generate") and "request_id" not in body:
+        check = client.post("/api/v1" + path.removesuffix("/generate") + "/preview", headers=ORIGIN, json=body)
+        tokens = [row.get("preview_token", "") for row in check.json()] if check.status_code == 200 else [""] * len(body["entries"])
+        body = {**body, "request_id": str(uuid4()), "preview_tokens": tokens}
     response = client.request(method, "/api/v1" + path, headers=ORIGIN, json=body)
     assert response.status_code == expected, response.text
     return response.json() if expected != 204 else None
@@ -101,6 +106,7 @@ def receive_task_bottles(client, project, *rows):
     assert all(not row["error"] for row in previews)
     receipt = task_call(client, "POST", path + "/receipts", {
         "samples": rows, "request_id": str(uuid4()), "confirm_duplicates": True,
+        "checklist_status": "已核对",
         "preview_tokens": [row["preview_token"] for row in previews],
     }, 201)
     return [row for row in task_call(client, "GET", f"/samples?project_id={project}")["rows"]
@@ -118,12 +124,191 @@ def task_catalog_entries(client):
     return indicator["id"], second["id"], method["id"], method_data
 
 
+def task_preview_payload(client, path, entries):
+    plan = task_call(client, "POST", path + "/preview", {"entries": entries})
+    return {"request_id": str(uuid4()), "entries": entries,
+            "preview_tokens": [row.get("preview_token", "") for row in plan]}
+
+
+def test_ui05_project_revocation_and_batch_review(m1d):
+    (_, admin), (_, lab), (_, other) = m1d
+    indicator, _, _, _ = task_catalog_entries(admin)
+    empty = task_call(lab, "POST", "/projects", {"name": "虚拟误建空项目"}, 201)["id"]
+    revoke = {"confirmed": True, "reason": "虚拟重复建立"}
+    task_call(other, "POST", f"/projects/{empty}/revoke", revoke, 403)
+    task_call(lab, "POST", f"/projects/{empty}/revoke", revoke)
+    assert empty not in {row["id"] for row in task_call(admin, "GET", "/projects")}
+    assert empty in {row["id"] for row in task_call(admin, "GET", "/projects?revoked=true")}
+    task_call(lab, "POST", f"/samples/projects/{empty}/preview", {"samples": [{"original_code": "TEST"}]}, 409)
+    project = task_call(lab, "POST", "/projects", {"name": "虚拟撤销保护项目"}, 201)["id"]
+    site = task_call(admin, "POST", "/reference/sites", {"name": "虚拟点位", "category": "地表水", "code": "02"}, 201)
+    prefix = f"/samples/projects/{project}"
+    samples = [{"original_code": code, "indicator_ids": [indicator]} for code in ("202612db02-3", "202612DB02-3")]
+    preview = task_call(lab, "POST", prefix + "/preview", {"samples": samples})
+    assert all(row["actual_site_id"] == site["id"] and row["duplicates"] for row in preview)
+    receipt = task_call(lab, "POST", prefix + "/receipts", {
+        "request_id": str(uuid4()), "samples": samples, "confirm_duplicates": True,
+        "preview_tokens": [row["preview_token"] for row in preview],
+    }, 201)["receipt_id"]
+    groups = task_call(lab, "GET", f"/samples?grouped=true&project_id={project}&search=db02")
+    assert groups["total"] == 1 and groups["rows"][0]["group_count"] == 2
+    rows = task_call(lab, "GET", f"/samples?group_key={groups['rows'][0]['group_key']}")["rows"]
+    assert {row["bottle_no"] for row in rows} == {1, 2}
+    assert {row["original_code"] for row in rows} == {"202612db02-3", "202612DB02-3"}
+    assert all(row["physical_status"] == "已接收" and row["review_status"] == "待核对" for row in rows)
+    task_call(lab, "PATCH", f"/samples/receipts/{receipt}/checklist", {"checklist_status": "已核对"})
+    assert task_call(lab, "GET", f"/samples/{rows[0]['id']}")["review_status"] == "待核对"
+    assert task_call(lab, "POST", prefix + "/review", {"receipt_id": receipt}) == {"reviewed": 2}
+    reviewed = task_call(lab, "GET", f"/samples/{rows[0]['id']}")
+    assert reviewed["review_status"] == "已核对" and reviewed["reviewed_at"] and reviewed["reviewer_name"]
+    assert task_call(lab, "GET", f"/samples?project_id={project}&review=reviewed&checklist=已核对&site_search=DB02")["total"] == 2
+    path = f"/tasks/projects/{project}"
+    entry = {"sample_id": rows[0]["id"], "indicator_id": indicator, "source": "planned"}
+    task_call(lab, "POST", path + "/generate", {"entries": [entry]})
+    task_call(lab, "POST", f"/projects/{project}/revoke", revoke, 409)
+    task_call(lab, "PATCH", f"/samples/{rows[0]['id']}/cancel", {"reason": "虚拟撤销"}, 409)
+    task = task_call(admin, "GET", f"/tasks?view=all&project_id={project}")["rows"][0]
+    task_call(admin, "PATCH", f"/tasks/{task['id']}/cancel", {"reason": "虚拟误建"})
+    for sample in rows:
+        task_call(lab, "PATCH", f"/samples/{sample['id']}/cancel", {"reason": "虚拟撤销"})
+    task_call(lab, "POST", f"/projects/{project}/revoke", revoke)
+    assert task_call(lab, "GET", f"/samples?project_id={project}")["total"] == 0
+    assert task_call(lab, "GET", f"/samples?project_id={project}&physical=all")["total"] == 2
+    assert task_call(lab, "GET", f"/tasks?project_id={project}&status=已取消&view=all")["total"] == 1
+    task_call(lab, "POST", path + "/generate", {"entries": [entry]}, 409)
+
+
+def test_r07_task_plan_changes_replay_and_concurrent_request(m1d):
+    (admin_id, client), _, _ = m1d
+    indicator, extra, method, method_input = task_catalog_entries(client)
+    project = task_call(client, "POST", "/projects", {"name": "虚拟 R07 任务项目"}, 201)["id"]
+    sample, = receive_task_bottles(client, project, {"original_code": "00007", "indicator_ids": [indicator]})
+    path = f"/tasks/projects/{project}"
+    entry = {"sample_id": sample["id"], "indicator_id": indicator, "source": "planned",
+             "method_id": method, "assignee_id": admin_id}
+    old = task_preview_payload(client, path, [entry])
+    task_call(client, "PUT", f"/reference/methods/{method}", {**method_input, "scope": "虚拟变化后的适用范围"})
+    task_call(client, "POST", path + "/generate", old, 409)
+    old = task_preview_payload(client, path, [entry])
+    task_call(client, "PUT", f"/samples/{sample['id']}", {"original_code": "00007", "category": "地表水",
+              "indicator_ids": [indicator], "reason": "虚拟补充类别"})
+    task_call(client, "POST", path + "/generate", old, 409)
+    new = task_preview_payload(client, path, [entry])
+    with ThreadPoolExecutor(2) as pool:
+        jobs = [pool.submit(task_call, client, "POST", path + "/generate", new) for _ in range(2)]
+        assert [job.result(timeout=10) for job in jobs] == [{"created": 1, "skipped": 0}] * 2
+    task_call(client, "PATCH", f"/reference/methods/{method}/status", {"active": False})
+    assert task_call(client, "POST", path + "/generate", new) == {"created": 1, "skipped": 0}
+    assert task_call(client, "POST", path + "/generate", {"entries": [entry]}) == {"created": 0, "skipped": 1}
+    task_call(client, "POST", path + "/generate", {"entries": [
+        {**entry, "indicator_id": extra, "method_id": None, "source": "additional", "reason": "虚拟追加"},
+    ]})
+    detail = task_call(client, "GET", f"/samples/{sample['id']}")
+    assert len(detail["indicator_snapshot"]) == len(detail["additional_tasks"]) == 1
+    assert len(detail["current_tasks"]) == 2
+    task_call(client, "PATCH", f"/tasks/{detail['additional_tasks'][0]['id']}/cancel", {"reason": "虚拟撤回追加"})
+    detail = task_call(client, "GET", f"/samples/{sample['id']}")
+    assert len(detail["indicator_snapshot"]) == len(detail["current_tasks"]) == len(detail["cancelled_tasks"]) == 1
+
+
+def test_ui05_thousand_bottles_and_three_thousand_tasks(m1d, isolated_engine):
+    (admin_id, client), _, _ = m1d
+    indicator, second, method, _ = task_catalog_entries(client)
+    third = task_call(client, "POST", "/reference/indicators", {"name": "虚拟规模第三指标"}, 201)["id"]
+    project = task_call(client, "POST", "/projects", {"name": "虚拟千瓶项目"}, 201)["id"]
+    with isolated_engine.begin() as db:
+        db.execute(text("INSERT INTO monitoring_sites (id, name, category, code) VALUES (:id,:name,'地表水',:code)"),
+                   [{"id": uuid4(), "name": f"虚拟规模点位 {n}", "code": f"{n:03d}"} for n in range(1, 201)])
+    prefix = f"/samples/projects/{project}"
+    body = "瓶身编号\t瓶数\n" + "\n".join(f"202612db{index:03d}\t5" for index in range(1, 201))
+    parsed = task_call(client, "POST", prefix + "/paste", {"text": body})
+    assert len(parsed) == 200 and sum(row["quantity"] for row in parsed) == 1000
+    rows = [{**{k: value for k, value in group.items() if k != "quantity"},
+             "sampled_on": "2026-12-01" if index < 500 else "2026-12-02",
+             "received_at": "2026-12-03T08:00:00+08:00" if index == 499 else None,
+             "indicator_ids": [indicator, second, third]}
+            for index, group in enumerate(item for item in parsed for _ in range(item["quantity"]))]
+    timer = perf_counter()
+    preview = task_call(client, "POST", prefix + "/preview", {"samples": rows})
+    preview_time = perf_counter() - timer
+    data = {"request_id": str(uuid4()), "samples": rows, "preview_tokens": [row["preview_token"] for row in preview],
+            "confirm_duplicates": True}
+    task_call(client, "POST", prefix + "/receipts", {**data, "preview_tokens": [*data["preview_tokens"][:-1], "0" * 64]}, 409)
+    assert task_call(client, "GET", f"/samples?project_id={project}")["total"] == 0
+    assert task_call(client, "GET", prefix + "/batches")["total"] == 0
+    timer = perf_counter()
+    receipt = task_call(client, "POST", prefix + "/receipts", data, 201)
+    receive_time = perf_counter() - timer
+    assert task_call(client, "POST", prefix + "/receipts", data, 201) == receipt
+    assert task_call(client, "GET", f"/samples?project_id={project}&sampled_from=2026-12-02")["total"] == 500
+    assert task_call(client, "GET", f"/samples?project_id={project}&grouped=true")["total"] == 201
+    candidates = task_call(client, "GET", f"/tasks/projects/{project}/candidates?all_matching=true")
+    assert candidates["total"] == len(candidates["rows"]) == 1000
+    assert len({row["id"] for row in candidates["rows"]}) == 1000
+    entries = [{"sample_id": sample["id"], "indicator_id": item, "source": "planned", "assignee_id": admin_id,
+                "method_id": method if item == indicator else None}
+               for sample in candidates["rows"] for item in (indicator, second, third)]
+    path = f"/tasks/projects/{project}"
+    timer = perf_counter()
+    payload = task_preview_payload(client, path, entries)
+    plan_time = perf_counter() - timer
+    timer = perf_counter()
+    assert task_call(client, "POST", path + "/generate", payload) == {"created": 3000, "skipped": 0}
+    generate_time = perf_counter() - timer
+    assert task_call(client, "POST", path + "/generate", payload) == {"created": 3000, "skipped": 0}
+    assert task_call(client, "GET", "/tasks?view=mine")["total"] == 3000
+    print(f"UI05 1000 bottles, 3000 tasks: preview {preview_time:.2f}s, receive {receive_time:.2f}s, "
+          f"plan {plan_time:.2f}s, generate {generate_time:.2f}s")
+
+
+def test_ui05_upgrade_preserves_m1d_history_and_does_not_infer_review(isolated_engine):
+    ids = {name: uuid4() for name in ("u", "p", "r", "first", "second", "t")}
+    keep = ("detection_tasks", "task_method_references", "personal_task_scopes", "sample_receipts", "reference_changes")
+
+    def history(db):
+        return {table: db.exec_driver_sql(f"SELECT to_jsonb({table})::text FROM {table} ORDER BY 1").scalars().all()
+                for table in keep}
+
+    with isolated_engine.begin() as db:
+        config = migration_config()
+        config.attributes["connection"] = db
+        command.upgrade(config, "20261205_04")
+        ids["m"], ids["i"] = db.execute(text("SELECT id, indicator_id FROM method_versions LIMIT 1")).one()
+        db.execute(text("INSERT INTO app_users (id, username, password_hash, role) VALUES (:u,'virtual_ui05','虚拟','admin')"), ids)
+        db.execute(text("""INSERT INTO projects (id,name,created_at,updated_at,created_by,updated_by)
+                        VALUES (:p,'虚拟历史项目',now(),now(),:u,:u)"""), ids)
+        db.execute(text("""INSERT INTO sample_receipts (id,project_id,received_at,receiver_id,receiver_name,recorded_by,
+                        checklist_status,request_digest,created_at) VALUES (:r,:p,now(),:u,'虚拟',:u,'已核对','虚拟',now())"""), ids)
+        db.execute(text("""INSERT INTO samples (id,project_id,receipt_id,original_code,category,recognition,blind,bottle_name,
+                           indicator_snapshot,status,cancel_reason,notes,created_at,updated_at,updated_by)
+                           VALUES (:first,:p,:r,'00001db02','地表水','{}',false,'','[]','已接收','','甲',now(),now(),:u),
+                                  (:second,:p,:r,'00001DB02','地表水','{}',false,'','[]','已取消','虚拟撤销','乙',now(),now(),:u)"""), ids)
+        db.execute(text("""INSERT INTO detection_tasks (id,sample_id,indicator_id,indicator_name,method_id,method_snapshot,
+                           assignee_id,source,created_at,created_by,updated_at,updated_by)
+                           VALUES (:t,:first,:i,'虚拟保留指标',:m,'{}',:u,'planned',now(),:u,now(),:u)"""), ids)
+        db.execute(text("INSERT INTO task_method_references VALUES (:t,:m)"), ids)
+        db.execute(text("INSERT INTO personal_task_scopes VALUES (:p,:u,now(),false)"), ids)
+        db.execute(text("""INSERT INTO reference_changes (id,resource,record_id,actor_id,changed_at,action,changes)
+                           VALUES (:t,'detection_tasks',:t,:u,now(),'create','{}')"""), ids)
+        snapshot = history(db)
+        original = db.execute(text("SELECT id, original_code, status, notes FROM samples ORDER BY id")).all()
+    migrate(isolated_engine, "test")
+    migrate(isolated_engine, "test")
+    with isolated_engine.connect() as db:
+        assert history(db) == snapshot
+        rows = db.execute(text("""SELECT id, original_code, status, notes, normalized_code, bottle_no, reviewed_at
+                                 FROM samples ORDER BY id""")).all()
+        assert [row[:4] for row in rows] == original
+        assert {row.bottle_no for row in rows} == {1, 2}
+        assert all(row.normalized_code == "00001DB02" and row.reviewed_at is None for row in rows)
+
+
 def test_task_generation_is_atomic_idempotent_and_uses_physical_bottles(m1d, isolated_engine):
     (admin_id, client), _lab, _other = m1d
     indicator, second, method, _ = task_catalog_entries(client)
     project = task_call(client, "POST", "/projects", {"name": "虚拟并发任务项目"}, 201)["id"]
     bottle_rows = receive_task_bottles(client, project, *[
-        {"original_code": "虚拟同编号", "category": "地表水", "reviewed": True, "indicator_ids": [indicator, second]}
+        {"original_code": "虚拟同编号", "category": "地表水", "blind": True, "reviewed": True, "indicator_ids": [indicator, second]}
     ] * 2)
     assert len({row["id"] for row in bottle_rows}) == 2
     path = f"/tasks/projects/{project}"
@@ -177,7 +362,7 @@ def test_task_permissions_personal_scope_append_and_supplement(m1d):
     indicator, second, method, _ = task_catalog_entries(admin)
     series = task_call(admin, "POST", "/reference/series", {"name": "虚拟分配系列"}, 201)["id"]
     project = task_call(lab, "POST", "/projects", {"name": "虚拟个人范围项目", "series_id": series, "business_year": 2026}, 201)["id"]
-    first, = receive_task_bottles(lab, project, {"original_code": "虚拟甲", "indicator_ids": [indicator]})
+    first, = receive_task_bottles(lab, project, {"original_code": "虚拟甲", "blind": True, "indicator_ids": [indicator]})
     path = f"/tasks/projects/{project}"
     entry = {"sample_id": first["id"], "indicator_id": indicator, "source": "planned"}
     task_call(lab, "POST", path + "/generate", {"entries": [{**entry, "assignee_id": other_id}]}, 403)
@@ -191,7 +376,7 @@ def test_task_permissions_personal_scope_append_and_supplement(m1d):
     assert task_call(other, "GET", "/tasks")["total"] == 0
     lab_list = task_call(lab, "GET", f"/tasks?series_id={series}&business_year=2026&category=unknown&code=虚拟&method_id={method}&status=待核对")
     assert lab_list["total"] == 1 and lab_list["rows"][0]["sample_status"] == "待核对"
-    correction = {"original_code": "虚拟甲", "indicator_ids": [indicator], "reviewed": True, "reason": "虚拟类别确认"}
+    correction = {"original_code": "虚拟甲", "indicator_ids": [indicator], "reviewed": True, "blind": True, "reason": "虚拟类别确认"}
     task_call(lab, "PUT", f"/samples/{first['id']}", {**correction, "category": "污水"}, 409)
     task_call(lab, "PUT", f"/samples/{first['id']}", {**correction, "category": "地表水"})
     assert task_call(lab, "GET", "/tasks?status=待实验")["total"] == 1
@@ -226,7 +411,7 @@ def test_task_history_catalog_guards_and_sample_protection(m1d, isolated_engine)
     }, 201)["id"]
     project = task_call(admin, "POST", "/projects", {"name": "虚拟历史保护项目"}, 201)["id"]
     first, = receive_task_bottles(admin, project, {
-        "original_code": "虚拟历史样品", "category": "污水", "reviewed": True, "indicator_ids": [indicator],
+        "original_code": "虚拟历史样品", "category": "污水", "reviewed": True, "blind": True, "indicator_ids": [indicator],
     })
     path = f"/tasks/projects/{project}"
     plan = {"sample_id": first["id"], "indicator_id": indicator, "source": "planned", "assignee_id": admin_id}
@@ -242,7 +427,7 @@ def test_task_history_catalog_guards_and_sample_protection(m1d, isolated_engine)
     task_call(admin, "POST", path + "/generate", {"entries": [{**plan, "method_id": next_method}]})
     task = task_call(admin, "GET", "/tasks?status=待核对")["rows"][0]
     sample_path = f"/samples/{first['id']}"
-    original = {"original_code": "虚拟历史样品", "category": "污水", "reviewed": True,
+    original = {"original_code": "虚拟历史样品", "category": "污水", "reviewed": True, "blind": True,
                 "indicator_ids": [indicator], "reason": "虚拟纠错"}
     for change in ({"category": "地表水"}, {"indicator_ids": []}, {"original_code": "虚拟改号"}):
         task_call(admin, "PUT", sample_path, {**original, **change}, 409)
@@ -303,8 +488,11 @@ def test_m1d_upgrade_rollback_and_backup_restore(isolated_engine, tmp_path):
         """)).all()
 
     def snapshot(connection):
-        return {name: connection.exec_driver_sql(
-            f"SELECT to_jsonb({name})::text FROM {name} ORDER BY 1").scalars().all() for name in tables}
+        added = {"projects": ["revoked_at", "revoked_by", "revoke_reason"],
+                 "samples": ["normalized_code", "bottle_no", "reviewed_at", "reviewed_by"]}
+        return {name: connection.execute(text(
+            f"SELECT (to_jsonb({name}) - CAST(:added AS text[]))::text FROM {name} ORDER BY 1"),
+            {"added": added.get(name, [])}).scalars().all() for name in tables}
 
     with isolated_engine.connect() as connection:
         before = snapshot(connection)
@@ -853,7 +1041,7 @@ def test_sample_receipts_recognition_history_and_protection(isolated_engine, tmp
         "request_id": str(uuid4()), "samples": [{"original_code": digits}],
     }))
     assert second_batch["receipt_id"] != result["receipt_id"]
-    assert lab.get(base + project_path).json()["pending_count"] == 1
+    assert lab.get(base + project_path).json()["pending_count"] == 3
 
     cross_path = "/samples/projects/" + other["id"] + "/receipts"
     cross = create(cross_path, confirmed_receipt(cross_path, {

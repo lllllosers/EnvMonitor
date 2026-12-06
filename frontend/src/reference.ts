@@ -36,7 +36,7 @@ const code: Field = { key: 'code', label: '编号', max: 64, required: true }
 
 export const catalogs: Catalog[] = [
   {
-    key: 'series', label: '监测系列', title: '监测系列', search: '按系列名称搜索',
+    key: 'series', label: '项目分类', title: '项目分类', search: '按分类名称搜索',
     fields: [{ ...name, label: '系列名称' }, notes],
   },
   {

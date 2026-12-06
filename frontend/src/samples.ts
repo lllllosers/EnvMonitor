@@ -22,6 +22,7 @@ export interface SamplePreview {
   actual_site_code?: string
   bottle_name?: string
   indicator_names?: string[]
+  review_ready?: boolean
   preview_token?: string
   year_month?: string
   marker?: string
@@ -37,6 +38,8 @@ export interface SampleRow {
   project_name: string
   receipt_id: string
   original_code: string
+  normalized_code: string
+  bottle_no: number
   category: string
   site_id: string | null
   site_snapshot: ReferenceRecord | null
@@ -58,7 +61,20 @@ export interface SampleRow {
   status: string
   cancel_reason: string
   notes: string
+  physical_status: string
+  review_status: string
+  reviewed_at?: string | null
+  reviewer_name?: string
+  project_revoked?: boolean
+  group_key?: string
+  group_count?: number
+  current_tasks: SampleTaskLink[]
+  additional_tasks: SampleTaskLink[]
+  cancelled_tasks: SampleTaskLink[]
+  history?: { action: string; at: string; actor: string; changes: Record<string, { from: unknown; to: unknown }> }[]
 }
+
+export interface SampleTaskLink { id: string; name: string; source: string }
 
 export interface SampleOptions {
   sites: ReferenceRecord[]
@@ -70,7 +86,8 @@ export interface SampleOptions {
 
 export const checklistStates = ['未收到', '待核对', '已核对']
 export const sampleStates = ['已接收', '待核对', '已取消']
-export const samplePasteHeader = ['原始瓶身编号', '水样类别', '点位代码', '采样日期', '分瓶组合', '拟检指标', '备注'].join('\t')
+export const samplePasteHeader = ['瓶身编号', '瓶数', '水样类别', '点位代码', '采样日期', '单独接收时间', '分瓶组合', '拟检指标', '备注'].join('\t')
+export const normalizeBottle = (code: string) => code.replace(/[a-z]/g, letter => letter.toUpperCase())
 
 export function emptySample(): SampleDraft {
   return {
@@ -98,6 +115,6 @@ export function samplePayload(row: SampleDraft) {
   return { ...row, sampled_on: row.sampled_on || null, received_at: row.received_at ? new Date(row.received_at).toISOString() : null }
 }
 
-export function sampleRequest<T>(path: string, method: string, data: unknown) {
-  return request<T>('/samples' + path, { method, body: JSON.stringify(data) })
+export function sampleRequest<T>(path: string, method: string, data: unknown, signal?: AbortSignal) {
+  return request<T>('/samples' + path, { method, body: JSON.stringify(data), signal: signal ?? AbortSignal.timeout(60000) })
 }

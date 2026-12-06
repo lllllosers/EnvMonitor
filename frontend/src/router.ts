@@ -6,6 +6,7 @@ import LoginView from './views/LoginView.vue'
 import DashboardView from './views/DashboardView.vue'
 import ProjectsView from './views/ProjectsView.vue'
 import ProjectDetailView from './views/ProjectDetailView.vue'
+import ReceiptView from './views/ReceiptView.vue'
 import FutureView from './views/FutureView.vue'
 import ProfileView from './views/ProfileView.vue'
 import ReferenceView from './views/ReferenceView.vue'
@@ -26,7 +27,8 @@ export const router = createRouter({
         { path: '', component: DashboardView, meta: { title: '工作台' } },
         { path: 'projects', component: ProjectsView, meta: { title: '项目管理' } },
         { path: 'projects/:id', component: ProjectDetailView, meta: { title: '项目详情' } },
-        { path: 'samples', component: SampleCatalog, meta: { title: '样品管理' } },
+        { path: 'projects/:id/receive', component: ReceiptView, meta: { title: '接收样品' } },
+        { path: 'samples', component: SampleCatalog, meta: { title: '样品总库' } },
         { path: 'tasks', component: TaskCatalog, meta: { title: '检测任务' } },
         { path: 'profile', component: ProfileView, meta: { title: '个人资料' } },
         { path: 'reference', redirect: '/reference/sites' },

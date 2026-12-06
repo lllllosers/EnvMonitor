@@ -21,6 +21,7 @@ export interface TaskOptions {
   users: Choice[]
   projects: Choice[]
   series: Choice[]
+  bottles: Choice[]
 }
 export interface TaskSummary {
   received: number
@@ -37,6 +38,13 @@ export interface TaskRow {
   project_id: string
   project_name: string
   code: string
+  bottle_no: number
+  bottle_name: string
+  sampled_on: string | null
+  received_at: string
+  receipt_id: string
+  checklist_status: string
+  planned: Choice[]
   category: string
   sample_status: string
   blind: boolean
@@ -57,11 +65,19 @@ export interface TaskRow {
 export interface TaskSample {
   id: string
   code: string
+  bottle_no: number
+  bottle_name: string
+  bottle_id: string | null
+  sampled_on: string | null
+  received_at: string
+  receipt_id: string
   category: string
   status: string
+  sample_site_id: string | null
+  sample_notes: string
   blind: boolean
   planned: Choice[]
-  tasks: { indicator_id: string; cancelled: boolean }[]
+  tasks: { indicator_id: string; name: string; source: string; cancelled: boolean }[]
 }
 export interface PlanEntry {
   sample_id: string
@@ -78,12 +94,21 @@ export interface PlanResult {
   state: 'new' | 'existing' | 'cancelled' | 'invalid'
   warnings: string[]
   error: string
+  preview_token?: string
+  category?: string
+  method?: Omit<TaskMethod, 'indicator_id' | 'active'> | null
+  assignee_name?: string
 }
 export interface WorkloadItem { indicator_id: string; name: string; count: number }
 export interface ListResult<T> { rows: T[]; total: number }
 
 export function taskRequest<T>(path: string, method = 'GET', data?: object, signal?: AbortSignal) {
-  return request<T>('/tasks' + path, { method, body: data ? JSON.stringify(data) : undefined, signal })
+  return request<T>('/tasks' + path, { method, body: data ? JSON.stringify(data) : undefined,
+    signal: signal ?? AbortSignal.timeout(method === 'POST' ? 60000 : 12000) })
+}
+
+export function bottleLabel(bottle: Pick<TaskRow, 'code' | 'bottle_no'>) {
+  return `${bottle.code} · 第${bottle.bottle_no}瓶`
 }
 
 export function methodLabel(method: Pick<TaskMethod, 'name' | 'standard_no' | 'version'>) {

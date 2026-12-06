@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { account, message } from '../api'
+import { account, ApiError, message } from '../api'
 import {
-  matchingMethods, methodLabel, methodNeedsReview, taskRequest,
+  bottleLabel, matchingMethods, methodLabel, methodNeedsReview, taskRequest,
   type ListResult, type PlanEntry, type PlanResult, type TaskOptions, type TaskSample,
 } from '../tasks'
 
@@ -12,6 +12,7 @@ const emit = defineEmits<{ saved: [] }>()
 const open = defineModel<boolean>({ required: true })
 const step = ref(1)
 const code = ref('')
+const bottleFilter = ref('')
 const page = ref(1)
 const source = ref<ListResult<TaskSample>>({ rows: [], total: 0 })
 const selected = ref<Record<string, TaskSample>>({})
@@ -20,6 +21,7 @@ const planned = ref(true)
 const favoritesOnly = ref(false)
 const additionalReason = ref('')
 const entries = ref<PlanEntry[]>([])
+const planPage = ref(1)
 const result = ref<PlanResult[]>([])
 const batchIndicator = ref('')
 const batchMethod = ref('')
@@ -27,6 +29,21 @@ const batchAssignee = ref('')
 const error = ref('')
 const busy = ref(false)
 const loadingSamples = ref(false)
+const requestId = ref('')
+const frozen = ref<{ entries: PlanEntry[]; request_id: string; preview_tokens: string[] }>()
+const sampleGroups = computed(() => {
+  const groups = new Map<string, TaskSample[]>()
+  for (const row of source.value.rows) {
+    const key = JSON.stringify([row.code, row.receipt_id, row.bottle_id, row.sampled_on, row.received_at,
+      row.category, row.blind, row.sample_site_id, row.sample_notes, row.planned.map(item => item.id)])
+    const group = groups.get(key)
+    if (group) group.push(row)
+    else groups.set(key, [row])
+  }
+  return [...groups.entries()]
+})
+const pageEntries = computed(() => entries.value.slice((planPage.value - 1) * 30, planPage.value * 30))
+const pageResults = computed(() => result.value.slice((planPage.value - 1) * 30, planPage.value * 30))
 
 const endpoint = computed(() => '/projects/' + props.projectId)
 const samples = computed(() => Object.values(selected.value))
@@ -45,7 +62,10 @@ const newTotal = computed(() => result.value.filter(row => row.state === 'new').
 watch(open, visible => {
   if (!visible) return
   step.value = 1
+  frozen.value = undefined
+  requestId.value = crypto.randomUUID()
   code.value = additionalReason.value = batchAssignee.value = batchMethod.value = batchIndicator.value = ''
+  bottleFilter.value = ''
   page.value = 1
   selected.value = {}
   additions.value = []
@@ -55,15 +75,19 @@ watch(open, visible => {
   favoritesOnly.value = false
   error.value = ''
 })
-watch(code, () => { page.value = 1 })
-watch([open, page, code], async ([visible], _, onCleanup) => {
+watch([code, bottleFilter], () => { page.value = 1 })
+function candidateQuery(extra: Record<string, string>) {
+  const params = new URLSearchParams({ code: code.value, ...extra })
+  if (bottleFilter.value) params.set('bottle_id', bottleFilter.value)
+  return endpoint.value + '/candidates?' + params
+}
+watch([open, page, code, bottleFilter], async ([visible], _, onCleanup) => {
   if (!visible) return
   const controller = new AbortController()
   onCleanup(() => controller.abort())
   loadingSamples.value = true
   try {
-    const query = new URLSearchParams({ code: code.value, page: String(page.value) })
-    const response = await taskRequest<ListResult<TaskSample>>(endpoint.value + '/candidates?' + query, 'GET', undefined, controller.signal)
+    const response = await taskRequest<ListResult<TaskSample>>(candidateQuery({ page: String(page.value) }), 'GET', undefined, controller.signal)
     if (!controller.signal.aborted) source.value = response
   } catch (cause) {
     if (!controller.signal.aborted) error.value = message(cause)
@@ -71,12 +95,24 @@ watch([open, page, code], async ([visible], _, onCleanup) => {
     if (!controller.signal.aborted) loadingSamples.value = false
   }
 })
-watch(entries, () => { result.value = [] }, { deep: true })
+watch(entries, () => { result.value = []; planPage.value = Math.min(planPage.value, Math.max(1, Math.ceil(entries.value.length / 30))) }, { deep: true })
 watch(batchIndicator, () => { batchMethod.value = '' })
 
 function toggle(sample: TaskSample, checked: boolean) {
   if (checked) selected.value[sample.id] = sample
   else delete selected.value[sample.id]
+}
+async function selectMatching() {
+  busy.value = true
+  error.value = ''
+  try {
+    const response = await taskRequest<ListResult<TaskSample>>(candidateQuery({ all_matching: 'true' }))
+    if (new Set([...Object.keys(selected.value), ...response.rows.map(row => row.id)]).size > 1000) {
+      throw new ApiError(422, '一次最多选择 1000 瓶，请先清除部分选择。')
+    }
+    response.rows.forEach(row => { selected.value[row.id] = row })
+  } catch (cause) { error.value = message(cause) }
+  finally { busy.value = false }
 }
 
 function indicatorName(id: string) {
@@ -108,12 +144,13 @@ function prepare() {
       })
     }
   }
-  if (!rows.length || rows.length > 500) {
-    error.value = rows.length ? '单次最多安排 500 项检测，请缩小选择范围。' : '所选物理瓶没有待安排指标，请明确选择检测指标。'
+  if (!rows.length || rows.length > 10000) {
+    error.value = rows.length ? '单次最多安排 10000 项检测，请缩小选择范围。' : '所选物理瓶没有待安排指标，请明确选择检测指标。'
     return
   }
   error.value = ''
   entries.value = rows
+  planPage.value = 1
   step.value = 2
 }
 
@@ -143,17 +180,24 @@ async function preview() {
 }
 
 async function generate() {
-  if (busy.value || !newTotal.value || result.value.some(row => row.error)) return
+  if (busy.value || (!frozen.value && (!newTotal.value || result.value.some(row => row.error)))) return
   error.value = ''
   busy.value = true
   try {
-    const done = await taskRequest<{ created: number; skipped: number }>(endpoint.value + '/generate', 'POST', { entries: entries.value })
+    const payload = frozen.value ?? { entries: entries.value.map(entry => ({ ...entry })), request_id: requestId.value,
+      preview_tokens: result.value.map(item => item.preview_token ?? '') }
+    frozen.value = payload
+    const done = await taskRequest<{ created: number; skipped: number }>(endpoint.value + '/generate', 'POST', payload)
     ElMessage.success(`已新增 ${done.created} 项，跳过 ${done.skipped} 项已有任务`)
+    frozen.value = undefined
     open.value = false
     emit('saved')
   } catch (cause) {
     error.value = message(cause)
-    result.value = []
+    if (cause instanceof ApiError && cause.status >= 400 && cause.status < 500) {
+      result.value = []
+      frozen.value = undefined
+    } else error.value += ' 请重试同一次任务提交。'
   } finally {
     busy.value = false
   }
@@ -162,24 +206,35 @@ async function generate() {
 
 <template>
   <el-dialog v-model="open" title="安排检测任务" class="task-plan-dialog" :close-on-click-modal="false"
-    :show-close="!busy" :close-on-press-escape="!busy">
-    <fieldset class="task-fieldset" :disabled="busy">
+    :show-close="!busy && !frozen" :close-on-press-escape="!busy && !frozen">
+    <fieldset class="task-fieldset" :disabled="busy || !!frozen">
       <template v-if="step === 1">
         <div class="task-fields">
           <label>筛选样品编号<input v-model="code" class="entry-input" maxlength="160" /></label>
+          <label>分瓶组合<select v-model="bottleFilter" class="entry-input"><option value="">全部组合</option><option value="none">未指定</option>
+            <option v-for="item in options.bottles" :key="item.id" :value="item.id">{{ item.name }}</option></select></label>
           <label class="task-check"><input v-model="planned" type="checkbox" /> 使用接收时拟检指标</label>
           <label class="task-check"><input v-model="favoritesOnly" type="checkbox" /> 仅查看我的常用指标</label>
         </div>
-        <p role="status">已选 {{ samples.length }} 瓶</p>
+        <div class="reference-actions"><p role="status">跨页已选 {{ samples.length }} 瓶 · 符合筛选 {{ source.total }} 瓶</p>
+          <el-button text :disabled="!source.total || loadingSamples" @click="selectMatching">选择全部符合筛选</el-button>
+          <el-button v-if="samples.length" text @click="selected = {}">清除选择</el-button></div>
         <p v-if="loadingSamples">正在加载样品…</p>
         <p v-else-if="!source.rows.length">没有符合条件的样品。</p>
         <ul v-else class="task-plan-rows">
-          <li v-for="sample in source.rows" :key="sample.id">
-            <label class="task-check"><input type="checkbox" :checked="!!selected[sample.id]"
-              @change="toggle(sample, ($event.target as HTMLInputElement).checked)" />
-              <strong>{{ sample.code }}</strong> · {{ sample.category || '类别待确认' }} · {{ sample.status }}<span v-if="sample.blind"> · 盲样</span>
-            </label>
-            <small>待安排拟检 {{ pendingNames(sample).join('、') || '无' }} · 已建 {{ sample.tasks.length }} 项</small>
+          <li v-for="[key, bottles] in sampleGroups" :key="key">
+            <details :open="bottles.length === 1"><summary>{{ bottles[0]?.code }} · {{ bottles.length }} 瓶 · {{ bottles[0]?.bottle_name || '未指定组合' }}</summary>
+              <div v-for="sample in bottles" :key="sample.id" class="task-plan-bottle">
+                <label class="task-check"><input type="checkbox" :checked="!!selected[sample.id]" :aria-label="'选择 ' + bottleLabel(sample)"
+                    @change="toggle(sample, ($event.target as HTMLInputElement).checked)" />
+                  <strong>{{ bottleLabel(sample) }}</strong> · {{ sample.category || '类别待确认' }} · {{ sample.status }}<span v-if="sample.blind"> · 盲样</span>
+                </label>
+                <small>采样 {{ sample.sampled_on || '待确认' }} · 接收 {{ new Date(sample.received_at).toLocaleString('zh-CN') }} ·
+                  接收拟检 {{ sample.planned.map(item => item.name).join('、') || '无' }} · 待安排 {{ pendingNames(sample).join('、') || '无' }} · 已建 {{ sample.tasks.length }} 项</small>
+                <p v-if="sample.tasks.length"><small>当前 {{ sample.tasks.filter(item => !item.cancelled).map(item => item.name + (item.source === 'additional' ? '（追加）' : '')).join('、') || '无' }}
+                  · 已取消 {{ sample.tasks.filter(item => item.cancelled).map(item => item.name).join('、') || '无' }}</small></p>
+              </div>
+            </details>
           </li>
         </ul>
         <el-pagination v-if="source.total > 40" v-model:current-page="page" :page-size="40" :total="source.total" layout="prev, pager, next" />
@@ -207,12 +262,13 @@ async function generate() {
           <el-button @click="applyAssignee">应用负责人</el-button>
         </div>
         <ul class="task-plan-rows">
-          <li v-for="(row, index) in entries" :key="row.sample_id + row.indicator_id">
-            <div class="task-row-heading"><strong>{{ selected[row.sample_id]?.code }} · {{ indicatorName(row.indicator_id) }}</strong>
-              <el-button text @click="entries.splice(index, 1)">移除此项</el-button>
+          <li v-for="(row, pageIndex) in pageEntries" :key="row.sample_id + row.indicator_id">
+            <div class="task-row-heading"><strong>{{ bottleLabel(selected[row.sample_id]!) }} · {{ pageResults[pageIndex]?.indicator_name || indicatorName(row.indicator_id) }}</strong>
+              <el-button text @click="entries.splice((planPage - 1) * 30 + pageIndex, 1)">移除此项</el-button>
             </div>
-            <p v-if="existing(row) || ['existing', 'cancelled'].includes(result[index]?.state ?? '')">
-              {{ existing(row)?.cancelled || result[index]?.state === 'cancelled' ? '已有取消任务，须单独恢复' : '已有任务，保留原安排' }}
+            <small>{{ selected[row.sample_id]?.bottle_name || '未指定组合' }} · {{ row.source === 'planned' ? '接收拟检' : '后续追加' }}</small>
+            <p v-if="existing(row) || ['existing', 'cancelled'].includes(pageResults[pageIndex]?.state ?? '')">
+              {{ existing(row)?.cancelled || pageResults[pageIndex]?.state === 'cancelled' ? '已有取消任务，须单独恢复' : '已有任务，保留原安排' }}
             </p>
             <template v-else>
               <div class="task-fields">
@@ -231,10 +287,17 @@ async function generate() {
                 方法适用性待核对
               </p>
             </template>
-            <p v-if="result[index]?.error" class="reference-error">{{ result[index]?.error }}</p>
-            <p v-else-if="result[index]?.warnings.length">{{ result[index]?.warnings.join(' · ') }}</p>
+            <template v-if="pageResults[pageIndex]?.state === 'new'">
+              <p>{{ pageResults[pageIndex]?.category || '类别待确认' }} · {{ pageResults[pageIndex]?.assignee_name || '暂未分配' }}</p>
+              <p v-if="pageResults[pageIndex]?.method">{{ methodLabel(pageResults[pageIndex]!.method!) }}
+                <small>· {{ pageResults[pageIndex]!.method!.scope || '适用范围待核对' }}</small>
+              </p>
+            </template>
+            <p v-if="pageResults[pageIndex]?.error" class="reference-error">{{ pageResults[pageIndex]?.error }}</p>
+            <p v-else-if="pageResults[pageIndex]?.warnings.length">{{ pageResults[pageIndex]?.warnings.join(' · ') }}</p>
           </li>
         </ul>
+        <el-pagination v-if="entries.length > 30" v-model:current-page="planPage" :page-size="30" :total="entries.length" layout="prev, pager, next" />
         <p v-if="result.length" role="status">
           将新增 {{ newTotal }} 项 · 已有 {{ result.filter(row => row.state === 'existing').length }} 项 ·
           已取消 {{ result.filter(row => row.state === 'cancelled').length }} 项 · 无法生成 {{ result.filter(row => row.error).length }} 项
@@ -245,9 +308,9 @@ async function generate() {
     <template #footer>
       <el-button v-if="step === 1" type="primary" :disabled="!samples.length" @click="prepare">核对任务清单</el-button>
       <div v-else class="reference-actions">
-        <el-button :disabled="busy" @click="step = 1; result = []">返回选样</el-button>
-        <el-button :loading="busy" :disabled="!entries.length" @click="preview">预览生成</el-button>
-        <el-button type="primary" :disabled="busy || !newTotal || result.some(row => row.error)" @click="generate">确认生成 {{ newTotal }} 项</el-button>
+        <el-button :disabled="busy || !!frozen" @click="step = 1; result = []">返回选样</el-button>
+        <el-button :loading="busy" :disabled="!entries.length || !!frozen" @click="preview">预览生成</el-button>
+        <el-button type="primary" :disabled="busy || (!frozen && (!newTotal || result.some(row => row.error)))" @click="generate">{{ frozen ? '重试本次任务提交' : '确认生成 ' + newTotal + ' 项' }}</el-button>
       </div>
     </template>
   </el-dialog>

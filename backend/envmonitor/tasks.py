@@ -1,4 +1,8 @@
 """Detection task planning and personal scope, before experimental work."""
+import hmac
+import json
+from hashlib import sha256
+from secrets import token_bytes
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -12,17 +16,21 @@ from sqlalchemy.orm import Session
 from .auth import ProjectUser
 from .db import DbSession
 from .models import (
-    DetectionTask as Task, Indicator, MethodVersion, MonitoringSeries, PersonalTaskScope as Scope, Project,
-    ReferenceChange, Role, Sample, TaskMethodReference, User, WaterCategory, now, sample_indicators, user_indicators,
+    BottleCombination, DetectionTask as Task, Indicator, MethodVersion, MonitoringSeries, PersonalTaskScope as Scope, Project,
+    ReferenceChange, Role, Sample, SampleReceipt, TaskMethodReference, TaskPlanSubmission, User, WaterCategory,
+    now, sample_indicators, user_indicators,
 )
 from .projects import find_project
 from .reference import Note, StrictInput, audit, record_view, write
+from .sample_labels import normalize_code
 
 router = APIRouter(prefix="/tasks", tags=["检测任务"])
 Reason = Annotated[Note, StringConstraints(min_length=1)]
 TaskSource = Literal["planned", "additional"]
 TaskState = Literal["待分配", "待确定方法", "待核对", "待实验", "已取消"]
 VIEW = Literal["mine", "all", "unassigned"]
+MAX_TASKS = 10000
+PLAN_KEY = token_bytes(32)
 
 
 class PlanEntry(StrictInput):
@@ -36,7 +44,12 @@ class PlanEntry(StrictInput):
 
 
 class Plan(StrictInput):
-    entries: list[PlanEntry] = Field(min_length=1, max_length=500)
+    entries: list[PlanEntry] = Field(min_length=1, max_length=MAX_TASKS)
+
+
+class TaskGeneration(Plan):
+    request_id: UUID
+    preview_tokens: list[Annotated[str, StringConstraints(pattern=r"^(?:[0-9a-f]{64})?$")]] = Field(max_length=MAX_TASKS)
 
 
 class TaskAdjustment(StrictInput):
@@ -66,7 +79,7 @@ def catalogs(db: Session, model, ids: set[UUID], *, lock: bool = False) -> dict:
         return {}
     statement = select(model).where(model.id.in_(ids)).order_by(model.id)
     if lock:
-        statement = statement.with_for_update(read=True)
+        statement = statement.with_for_update(read=True).execution_options(populate_existing=True)
     return {row.id: row for row in db.scalars(statement)}
 
 
@@ -94,12 +107,18 @@ def method_review(sample: Sample, method: MethodVersion) -> bool:
     return not sample.category or not method.sample_categories or not method.scope
 
 
-def set_method(db: Session, task: Task, method: MethodVersion | None) -> None:
-    task.method_id = method.id if method else None
-    task.method_snapshot = jsonable_encoder({
+def method_facts(method: MethodVersion | None) -> dict | None:
+    if method is None:
+        return None
+    return jsonable_encoder({
         key: getattr(method, key) for key in
         ("id", "name", "standard_no", "version", "sample_categories", "scope", "source", "official_url")
-    }) if method else None
+    })
+
+
+def set_method(db: Session, task: Task, method: MethodVersion | None) -> None:
+    task.method_id = method.id if method else None
+    task.method_snapshot = method_facts(method)
     if method:
         db.flush()
         db.execute(insert(TaskMethodReference).values(task_id=task.id, method_id=method.id).on_conflict_do_nothing())
@@ -113,7 +132,8 @@ def task_facts(task: Task) -> dict:
 
 def task_checks():
     need_review = or_(
-        Sample.status == "待核对", Sample.category == "", Indicator.active.is_(False),
+        Sample.reviewed_at.is_(None), SampleReceipt.checklist_status != "已核对",
+        Sample.category == "", Indicator.active.is_(False),
         and_(Task.method_id.is_not(None), or_(
             MethodVersion.active.is_(False), MethodVersion.scope == "",
             func.cardinality(MethodVersion.sample_categories) == 0,
@@ -132,7 +152,8 @@ def task_checks():
 
 def task_query(*columns):
     return (select(*columns).select_from(Task).join(Sample, Sample.id == Task.sample_id)
-            .join(Project, Project.id == Sample.project_id).join(Indicator, Indicator.id == Task.indicator_id)
+            .join(Project, Project.id == Sample.project_id).join(SampleReceipt, SampleReceipt.id == Sample.receipt_id)
+            .join(Indicator, Indicator.id == Task.indicator_id)
             .outerjoin(MethodVersion, MethodVersion.id == Task.method_id))
 
 
@@ -158,21 +179,24 @@ def list_tasks(db: DbSession, actor: ProjectUser, view: VIEW = "mine",
         filters.append(Task.cancelled.is_(False))
     elif status:
         filters.append(checks[status])
+    if status != "已取消" and not sample_id:
+        filters.append(Project.revoked_at.is_(None))
     if code.strip():
-        filters.append(Sample.original_code.icontains(code.strip(), autoescape=True))
+        filters.append(Sample.normalized_code.contains(normalize_code(code.strip()), autoescape=True))
     count = db.scalar(task_query(func.count()).where(*filters))
-    statement = (task_query(Task, Sample, Project.name, User, *checks.values())
+    statement = (task_query(Task, Sample, SampleReceipt, Project.name, Project.revoked_at, User, *checks.values())
                  .outerjoin(User, User.id == Task.assignee_id).where(*filters)
                  .order_by(Task.created_at.desc(), Task.id).offset((page - 1) * 30).limit(30))
     return {"total": count, "rows": [
         {**task_facts(task), "id": task.id, "project_id": sample.project_id, "project_name": project_name,
-         "code": sample.original_code, "category": sample.category, "sample_status": sample.status, "blind": sample.blind,
+         **bottle_context(sample, receipt),
+         "sample_status": "已取消" if sample.status == "已取消" else ("待核对" if not sample.reviewed_at else "已核对"),
          "assignee_name": public_user(owner), "states": [key for key, matched in zip(checks, flags) if matched],
          "created_at": task.created_at, "created_by": task.created_by,
          "updated_at": task.updated_at, "updated_by": task.updated_by,
-         "can_edit": actor.role == Role.ADMIN or task.assignee_id in (None, actor.id),
-         "can_manage": actor.role == Role.ADMIN or task.assignee_id == actor.id}
-        for task, sample, project_name, owner, *flags in db.execute(statement)
+         "can_edit": not revoked and (actor.role == Role.ADMIN or task.assignee_id in (None, actor.id)),
+         "can_manage": not revoked and (actor.role == Role.ADMIN or task.assignee_id == actor.id)}
+        for task, sample, receipt, project_name, revoked, owner, *flags in db.execute(statement)
     ]}
 
 
@@ -187,9 +211,12 @@ def task_options(db: DbSession, actor: ProjectUser) -> dict:
         "methods": [record_view(item) for item in db.scalars(select(MethodVersion).order_by(MethodVersion.name,
                                                                                           MethodVersion.version))],
         "users": [{"id": user.id, "name": public_user(user)} for user in db.scalars(select(User).order_by(User.username))],
-        "projects": [dict(row) for row in db.execute(select(Project.id, Project.name).order_by(Project.name)).mappings()],
+        "projects": [dict(row) for row in db.execute(select(Project.id, Project.name).where(
+            Project.revoked_at.is_(None)).order_by(Project.name)).mappings()],
         "series": [dict(row) for row in db.execute(
             select(MonitoringSeries.id, MonitoringSeries.name).order_by(MonitoringSeries.name)).mappings()],
+        "bottles": [dict(row) for row in db.execute(
+            select(BottleCombination.id, BottleCombination.name).order_by(BottleCombination.name)).mappings()],
     }
 
 
@@ -247,23 +274,40 @@ def confirm_scope(project_id: UUID, db: DbSession, actor: ProjectUser) -> dict:
 @router.get("/projects/{project_id}/candidates")
 def candidates(project_id: UUID, db: DbSession, _actor: ProjectUser,
                code: Annotated[str, Query(max_length=160)] = "",
+               bottle_id: UUID | Literal["none"] | None = None, all_matching: bool = False,
                page: Annotated[int, Query(ge=1)] = 1) -> dict:
     find_project(db, project_id)
     filters = [Sample.project_id == project_id, Sample.status != "已取消"]
     if code.strip():
-        filters.append(Sample.original_code.icontains(code.strip(), autoescape=True))
+        filters.append(Sample.normalized_code.contains(normalize_code(code.strip()), autoescape=True))
+    if bottle_id == "none":
+        filters.append(Sample.bottle_id.is_(None))
+    elif bottle_id:
+        filters.append(Sample.bottle_id == bottle_id)
     total = db.scalar(select(func.count()).select_from(Sample).where(*filters))
-    samples = list(db.scalars(select(Sample).where(*filters).order_by(Sample.created_at.desc(), Sample.id)
-                              .offset((page - 1) * 40).limit(40)))
+    if all_matching and total > 1000:
+        raise HTTPException(status_code=422, detail="跨页选取最多 1000 瓶，请按编号或分瓶组合缩小范围。")
+    samples = list(db.execute(select(Sample, SampleReceipt).join(SampleReceipt, Sample.receipt_id == SampleReceipt.id)
+                              .where(*filters).order_by(Sample.normalized_code, Sample.bottle_no)
+                              .offset(0 if all_matching else (page - 1) * 40).limit(1000 if all_matching else 40)))
     existing: dict[UUID, list] = {}
-    for sample_id, indicator_id, cancelled in db.execute(select(Task.sample_id, Task.indicator_id, Task.cancelled)
-                                                        .where(Task.sample_id.in_([row.id for row in samples]))):
-        existing.setdefault(sample_id, []).append({"indicator_id": indicator_id, "cancelled": cancelled})
+    for sample_id, indicator_id, name, source, cancelled in db.execute(
+        select(Task.sample_id, Task.indicator_id, Task.indicator_name, Task.source, Task.cancelled)
+                                                        .where(Task.sample_id.in_([row.id for row, _ in samples]))):
+        existing.setdefault(sample_id, []).append({"indicator_id": indicator_id, "name": name, "source": source, "cancelled": cancelled})
     return {"total": total, "rows": [
-        {"id": sample.id, "code": sample.original_code, "category": sample.category,
-         "status": sample.status, "blind": sample.blind, "planned": sample.indicator_snapshot,
-         "tasks": existing.get(sample.id, [])} for sample in samples
+        {"id": sample.id, **bottle_context(sample, receipt), "bottle_id": sample.bottle_id,
+         "status": "已核对" if sample.reviewed_at else "待核对",
+         "tasks": existing.get(sample.id, [])} for sample, receipt in samples
     ]}
+
+
+def bottle_context(sample: Sample, receipt: SampleReceipt) -> dict:
+    return {"code": sample.normalized_code, "bottle_no": sample.bottle_no, "bottle_name": sample.bottle_name,
+            "category": sample.category, "blind": sample.blind, "sampled_on": sample.sampled_on,
+            "receipt_id": receipt.id, "received_at": sample.received_at or receipt.received_at,
+            "checklist_status": receipt.checklist_status, "planned": sample.indicator_snapshot,
+            "sample_notes": sample.notes, "sample_site_id": sample.site_id}
 
 
 def check_entry(entry: PlanEntry, sample: Sample, indicator: Indicator | None, method: MethodVersion | None,
@@ -284,30 +328,43 @@ def check_entry(entry: PlanEntry, sample: Sample, indicator: Indicator | None, m
     check_method(sample, entry.indicator_id, method, entry.method_id)
 
 
+def plan_token(project_id: UUID, actor: User, entry: PlanEntry, sample: Sample, receipt: SampleReceipt,
+               indicator: Indicator, method: MethodVersion | None, assignee: User | None) -> str:
+    facts = {"project_id": project_id, "actor_id": actor.id, "entry": entry,
+             "sample": bottle_context(sample, receipt), "site_id": sample.site_id, "site_snapshot": sample.site_snapshot,
+             "physical_status": sample.status, "reviewed_at": sample.reviewed_at, "reviewed_by": sample.reviewed_by,
+             "indicator": indicator.name, "method": method_facts(method), "assignee": public_user(assignee)}
+    return hmac.digest(PLAN_KEY, json.dumps(jsonable_encoder(facts), sort_keys=True, ensure_ascii=False).encode(), "sha256").hex()
+
+
 def evaluate_plan(db: Session, project_id: UUID, data: Plan, actor: User, *, apply: bool) -> list[dict]:
-    find_project(db, project_id, lock=apply)
+    project = find_project(db, project_id)
+    if project.revoked_at:
+        raise HTTPException(status_code=409, detail="项目已撤销，不能安排检测任务。")
     keys = {(entry.sample_id, entry.indicator_id) for entry in data.entries}
     if len(keys) != len(data.entries):
         raise HTTPException(status_code=422, detail="清单内同一物理瓶和指标只能选择一次。")
     samples = catalogs(db, Sample, {sample_id for sample_id, _ in keys})
     if any(sample_id not in samples or samples[sample_id].project_id != project_id for sample_id, _ in keys):
         raise HTTPException(status_code=422, detail="清单包含不存在或属于其他项目的样品。")
+    receipts = catalogs(db, SampleReceipt, {sample.receipt_id for sample in samples.values()})
     existing = {(task.sample_id, task.indicator_id): task for task in db.scalars(
         select(Task).where(Task.sample_id.in_(samples)))}
     pending = [entry for entry in data.entries if (entry.sample_id, entry.indicator_id) not in existing]
     methods = catalogs(db, MethodVersion, {entry.method_id for entry in pending if entry.method_id}, lock=apply)
     indicators = catalogs(db, Indicator, {entry.indicator_id for entry in pending}, lock=apply)
-    users = catalogs(db, User, {entry.assignee_id for entry in pending if entry.assignee_id})
+    users = catalogs(db, User, {entry.assignee_id for entry in pending if entry.assignee_id}, lock=apply)
     rows: list[dict] = []
     prepared = []
-    for entry in data.entries:
+    for index, entry in enumerate(data.entries):
         sample = samples[entry.sample_id]
         key = (sample.id, entry.indicator_id)
         current = existing.get(key)
         indicator = indicators.get(entry.indicator_id)
         method = methods.get(entry.method_id)
-        output = {"sample_id": sample.id, "indicator_id": entry.indicator_id,
-                  "code": sample.original_code, "indicator_name": current.indicator_name if current else
+        receipt = receipts[sample.receipt_id]
+        output = {"sample_id": sample.id, "indicator_id": entry.indicator_id, **bottle_context(sample, receipt),
+                  "indicator_name": current.indicator_name if current else
                   (indicator.name if indicator else "未知指标"), "warnings": [], "error": ""}
         rows.append(output)
         if current:
@@ -317,28 +374,44 @@ def evaluate_plan(db: Session, project_id: UUID, data: Plan, actor: User, *, app
             check_entry(entry, sample, indicator, method, users, actor)
         except HTTPException as error:
             if apply:
+                if data.preview_tokens[index]:
+                    raise HTTPException(409, f"第 {len(rows)} 项资料已变化，请重新预览。{error.detail}") from None
                 raise HTTPException(error.status_code, f"第 {len(rows)} 项。{error.detail}") from None
             output.update(state="invalid", error=error.detail)
             continue
         output["state"] = "new"
-        if sample.status == "待核对" or not sample.category:
+        if not sample.reviewed_at or not sample.category:
             output["warnings"].append("样品资料待核对")
+        if receipt.checklist_status != "已核对":
+            output["warnings"].append("交接清单待处理")
         if method and method_review(sample, method):
             output["warnings"].append("方法适用性待核对")
+        assignee = users.get(entry.assignee_id)
+        output["method"] = method_facts(method)
+        output["assignee_name"] = public_user(assignee)
+        token = plan_token(project_id, actor, entry, sample, receipt, indicator, method, assignee)
+        if apply and not hmac.compare_digest(data.preview_tokens[index], token):
+            raise HTTPException(409, f"第 {len(rows)} 项与预览不一致，请重新预览并核对。")
+        output["preview_token"] = token
         prepared.append((entry, indicator, method))
     if apply:
+        references = []
         for entry, indicator, method in prepared:
             task = Task(id=uuid4(), sample_id=entry.sample_id, indicator_id=entry.indicator_id,
                         indicator_name=indicator.name, source=entry.source, assignee_id=entry.assignee_id,
-                        notes=entry.notes, created_by=actor.id, updated_by=actor.id, cancelled=False, cancel_reason="")
+                        notes=entry.notes, created_by=actor.id, updated_by=actor.id, cancelled=False, cancel_reason="",
+                        method_id=method.id if method else None, method_snapshot=method_facts(method))
             db.add(task)
-            set_method(db, task, method)
+            if method:
+                references.append({"task_id": task.id, "method_id": method.id})
             audit(db, "detection_tasks", task.id, actor, "create", {}, {**task_facts(task), "reason": entry.reason})
+        if references:
+            db.flush()
+            db.execute(insert(TaskMethodReference), references)
         if any(entry.source == "additional" and not entry.assignee_id for entry, _, _ in prepared):
             invalidate_scopes(db, project_id)
         else:
             invalidate_scopes(db, project_id, {entry.assignee_id for entry, _, _ in prepared if entry.assignee_id})
-        db.commit()
     return rows
 
 
@@ -348,10 +421,22 @@ def plan_preview(project_id: UUID, data: Plan, db: DbSession, actor: ProjectUser
 
 
 @router.post("/projects/{project_id}/generate", dependencies=write)
-def generate_tasks(project_id: UUID, data: Plan, db: DbSession, actor: ProjectUser) -> dict:
+def generate_tasks(project_id: UUID, data: TaskGeneration, db: DbSession, actor: ProjectUser) -> dict:
+    find_project(db, project_id, lock=True, allow_revoked=True)
+    digest = sha256(data.model_dump_json(exclude={"request_id", "preview_tokens"}).encode()).hexdigest()
+    previous = db.get(TaskPlanSubmission, data.request_id)
+    if previous is not None:
+        if (previous.project_id, previous.actor_id, previous.digest) != (project_id, actor.id, digest):
+            raise HTTPException(409, "任务提交标识已用于另一份安排。")
+        return previous.result
+    if len(data.preview_tokens) != len(data.entries):
+        raise HTTPException(409, "请预览完整任务安排后再确认生成。")
     rows = evaluate_plan(db, project_id, data, actor, apply=True)
     created = sum(row["state"] == "new" for row in rows)
-    return {"created": created, "skipped": len(rows) - created}
+    result = {"created": created, "skipped": len(rows) - created}
+    db.add(TaskPlanSubmission(id=data.request_id, project_id=project_id, actor_id=actor.id, digest=digest, result=result))
+    db.commit()
+    return result
 
 
 def lock_tasks(db: Session, ids: list[UUID], actor: User) -> list[tuple[Task, Sample]]:

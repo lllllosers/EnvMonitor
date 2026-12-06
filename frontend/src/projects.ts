@@ -37,6 +37,12 @@ export interface Project extends ProjectInput {
   series_name: string
   received_count?: number
   pending_count?: number
+  task_count?: number
+  my_task_count?: number
+  checklist_counts?: Record<string, number>
+  can_revoke?: boolean
+  revoked_at?: string | null
+  revoke_reason?: string
 }
 
 export const businessTypes = ['例行监测', '委托监测', '采测分离', '其他']
@@ -86,4 +92,9 @@ export function updateProject(id: string, data: ProjectInput) {
 
 export function updateStatus(id: string, status: ProjectStatus) {
   return request<Project>(`/projects/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status }) })
+}
+
+export function copyProjectSettings(project: Project): ProjectInput {
+  return { name: '', description: project.description, series_id: project.series_id, business_year: project.business_year,
+    business_type: project.business_type, client_name: project.client_name, sampling_organization: project.sampling_organization }
 }

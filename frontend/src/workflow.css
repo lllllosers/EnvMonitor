@@ -1,0 +1,34 @@
+.workflow-panel { padding: clamp(11px, 2vw, 20px); display: grid; gap: 12px; min-width: 0; }
+.workflow-panel + .panel { margin-top: 14px; }
+.workflow-panel p, .workflow-panel h2 { margin: 0; }
+.workflow-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr)); gap: 9px; align-items: end; }
+.workflow-filters label, .receipt-entry-row label { display: grid; gap: 4px; min-width: 0; }
+.workflow-filters .task-check { display: flex; min-height: 36px; }
+.workflow-filters .el-select { width: 100%; }
+.workflow-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+.workflow-list li { padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; overflow-wrap: anywhere; }
+.workflow-list .entry-input { width: auto; }
+.workflow-secondary { display: block; color: var(--muted); }
+.project-directory { margin-top: 12px; }
+.directory-year { border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
+.directory-toggle { color: var(--slate); cursor: pointer; border: 0; background: transparent; padding: 9px 11px; font: inherit; font-weight: 650; text-align: left; }
+.directory-toggle::before { content: '▸'; display: inline-block; margin-right: 7px; color: var(--teal); }
+.directory-toggle[aria-expanded="true"]::before { transform: rotate(90deg); }
+.directory-class { border-top: 1px solid var(--line); margin: 0 8px; min-width: 0; }
+.receipt-workspace { padding-bottom: 0; }
+.receipt-steps { list-style-position: inside; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+.receipt-steps li { padding: 7px 9px; border-radius: 6px; color: var(--muted); }
+.receipt-steps li[aria-current="step"] { color: var(--teal); background: #e5f4ef; font-weight: 650; }
+.receipt-entry-row { display: grid; grid-template-columns: minmax(100px, 2fr) minmax(65px, .55fr) auto auto; gap: 8px; align-items: end; }
+.receipt-inset { border: 1px solid var(--line); border-radius: 8px; background: #f8fbfa; }
+.receipt-grid { overflow-wrap: anywhere; }
+.receipt-grid small { display: block; color: var(--muted); }
+.entry-count { max-width: 85px; }
+.receipt-actions { position: sticky; bottom: 0; z-index: 2; background: #fff; padding: 9px 0; border-top: 1px solid var(--line); }
+.task-plan-bottle { padding: 5px 0; border-bottom: 1px solid var(--line); }
+@media (max-width: 570px) {
+  .workflow-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .receipt-entry-row { grid-template-columns: minmax(0, 2fr) minmax(65px, 1fr); }
+  .receipt-steps { font-size: .83rem; gap: 2px; }
+  .receipt-steps li { padding: 5px 4px; }
+}

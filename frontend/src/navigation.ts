@@ -13,7 +13,7 @@ export const futureModules = [
 export const navigation = [
   { path: '/', title: '工作台', icon: Grid },
   { path: '/projects', title: '项目管理', icon: FolderOpened },
-  { path: '/samples', title: '样品管理', icon: Collection },
+  { path: '/samples', title: '样品总库', icon: Collection },
   { path: '/reference', title: '基础资料', icon: Tickets },
   { path: '/tasks', title: '检测任务', icon: List },
   ...futureModules,

@@ -15,7 +15,12 @@ EXPONENT = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?[Ee][+-]?[0-9]+", re.ASCII)
 DELIMITERS = "-_/"
 
 
-def recognize(db: Session, raw: str, separated: bool, blind: bool = False, *, lock: bool = False) -> dict:
+def normalize_code(raw: str) -> str:
+    return raw.translate(str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+
+
+def recognize(db: Session, raw: str, separated: bool, blind: bool = False, *, lock: bool = False,
+              catalog: dict[tuple[str, str], list[MonitoringSite]] | None = None) -> dict:
     code = raw.strip()
     result = {"category": "", "site_id": None, "site_name": "", "site_code": "",
               "year_month": "", "marker": "", "suffix": "", "status": "编号格式未知"}
@@ -52,12 +57,16 @@ def recognize(db: Session, raw: str, separated: bool, blind: bool = False, *, lo
     # Include every exact interpretation before choosing; an inactive match still makes the label ambiguous.
     candidates = [tail] + [tail[:index] for index, character in enumerate(tail)
                            if character in DELIMITERS and 0 < index < len(tail) - 1]
-    query = select(MonitoringSite).where(
-        MonitoringSite.category == category, func.upper(MonitoringSite.code).in_([item.upper() for item in candidates])
-    ).order_by(MonitoringSite.id)
-    if lock:
-        query = query.with_for_update(read=True).execution_options(populate_existing=True)
-    sites = list(db.scalars(query))
+    codes = {item.upper() for item in candidates}
+    if catalog is None:
+        query = select(MonitoringSite).where(
+            MonitoringSite.category == category, func.upper(MonitoringSite.code).in_(codes)
+        ).order_by(MonitoringSite.id)
+        if lock:
+            query = query.with_for_update(read=True).execution_options(populate_existing=True)
+        sites = list(db.scalars(query))
+    else:
+        sites = [site for code in codes for site in catalog.get((category, code), ())]
     if len(sites) > 1:
         return {**result, "status": "点位代码存在多种解释，请人工核对"}
     if not sites:

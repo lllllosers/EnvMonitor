@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { account, message } from '../api'
-import { matchingMethods, methodLabel, methodNeedsReview, taskRequest, type TaskOptions, type TaskRow } from '../tasks'
+import { bottleLabel, matchingMethods, methodLabel, methodNeedsReview, taskRequest, type TaskOptions, type TaskRow } from '../tasks'
 
 const props = defineProps<{ rows: TaskRow[]; options: TaskOptions; batch: boolean }>()
 const emit = defineEmits<{ saved: [] }>()
@@ -91,12 +91,15 @@ function date(value: string) {
 <template>
   <el-dialog v-model="open" :title="row ? '检测任务详情' : '批量调整检测任务'" class="reference-dialog"
     :show-close="!busy" :close-on-click-modal="false" :close-on-press-escape="!busy">
-    <p v-if="row"><strong>{{ row.code }} · {{ row.indicator_name }}</strong> · {{ row.category || '类别待确认' }}</p>
+    <p v-if="row"><strong>{{ bottleLabel(row) }} · {{ row.indicator_name }}</strong> · {{ row.category || '类别待确认' }}</p>
     <p v-else role="status">本次操作共选 {{ rows.length }} 项。仅修改勾选的字段。</p>
     <template v-if="mode === 'detail' && row">
       <dl class="reference-detail-fields">
         <dt>任务状态</dt><dd>{{ row.states.join(' · ') }}</dd>
         <dt>样品状态</dt><dd>{{ row.sample_status }}{{ row.blind ? ' · 盲样' : '' }}</dd>
+        <dt>接收信息</dt><dd>{{ date(row.received_at) }} · {{ row.bottle_name || '未指定组合' }} · 采样 {{ row.sampled_on || '待确认' }}</dd>
+        <dt>接收时拟检</dt><dd>{{ row.planned.map(item => item.name).join('、') || '无' }}</dd>
+        <dt>交接清单</dt><dd>{{ row.checklist_status }}</dd>
         <dt>来源</dt><dd>{{ row.source === 'planned' ? '接收拟检' : '补充或追加' }}</dd>
         <dt>负责人</dt><dd>{{ row.assignee_name || '暂未分配' }}</dd>
         <dt>方法版本</dt><dd>

@@ -3,11 +3,12 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRoute } from 'vue-router'
 import { message } from '../api'
-import { taskCategories, taskRequest, taskStates, type ListResult, type TaskOptions, type TaskRow, type TaskSummary } from '../tasks'
+import { bottleLabel, taskCategories, taskRequest, taskStates, type ListResult, type TaskOptions, type TaskRow, type TaskSummary } from '../tasks'
 import TaskActionsDialog from './TaskActionsDialog.vue'
 import TaskPlanDialog from './TaskPlanDialog.vue'
 
-const props = defineProps<{ projectId?: string }>()
+const props = defineProps<{ projectId?: string; archived?: boolean }>()
+const emit = defineEmits<{ changed: [] }>()
 const route = useRoute()
 const options = ref<TaskOptions>()
 const summary = ref<TaskSummary>()
@@ -16,7 +17,7 @@ const queryValue = (key: string) => typeof route.query[key] === 'string' ? route
 const filters = ref({
   view: props.projectId || queryValue('sample_id') ? 'all' : 'mine', indicator_id: queryValue('indicator_id'), method_id: '',
   project_id: props.projectId ?? '', series_id: '', category: '', assignee_id: '', business_year: '',
-  code: '', status: queryValue('status'), sample_id: queryValue('sample_id'),
+  code: '', status: props.archived ? '已取消' : queryValue('status'), sample_id: queryValue('sample_id'),
 })
 const page = ref(1)
 const refreshKey = ref(0)
@@ -113,6 +114,7 @@ function show(rows: TaskRow[], batch = false) {
 function refresh() {
   selected.value = {}
   refreshKey.value++
+  emit('changed')
 }
 
 function formatted(value: string) {
@@ -124,7 +126,7 @@ function formatted(value: string) {
   <section class="task-catalog" :class="{ 'panel task-global': !projectId }" aria-label="检测任务">
     <header class="task-row-heading">
       <h2 v-if="projectId">项目检测任务</h2><h1 v-else>检测任务</h1>
-      <el-button v-if="projectId" type="primary" :disabled="!options" @click="planOpen = true">安排检测任务</el-button>
+      <el-button v-if="projectId && !archived" type="primary" :disabled="!options" @click="planOpen = true">安排检测任务</el-button>
     </header>
     <template v-if="summary">
       <dl class="task-metrics">
@@ -147,7 +149,7 @@ function formatted(value: string) {
           <p v-else>尚未确认个人工作范围是否完整</p>
           <small>项目整体检测范围由项目安排另行维护。</small>
         </div>
-        <el-button :loading="confirming" @click="confirmScope">{{ scope?.confirmed_at ? '重新确认个人范围' : '确认个人工作范围' }}</el-button>
+        <el-button v-if="!archived" :loading="confirming" @click="confirmScope">{{ scope?.confirmed_at ? '重新确认个人范围' : '确认个人工作范围' }}</el-button>
       </div>
     </template>
     <p v-if="summaryError" class="reference-error" role="alert">{{ summaryError }} <el-button text @click="loadSummary">重试汇总</el-button></p>
@@ -168,8 +170,8 @@ function formatted(value: string) {
       <label v-if="!projectId">所属项目<select v-model="filters.project_id" class="entry-input">
         <option value="">全部项目</option><option v-for="item in options?.projects" :key="item.id" :value="item.id">{{ item.name }}</option>
       </select></label>
-      <label v-if="!projectId">监测系列<select v-model="filters.series_id" class="entry-input">
-        <option value="">全部系列</option><option v-for="item in options?.series" :key="item.id" :value="item.id">{{ item.name }}</option>
+      <label v-if="!projectId">项目分类<select v-model="filters.series_id" class="entry-input">
+        <option value="">全部分类</option><option v-for="item in options?.series" :key="item.id" :value="item.id">{{ item.name }}</option>
       </select></label>
       <label v-if="!projectId">业务年度<input v-model="filters.business_year" class="entry-input" type="number" min="1900" max="9999" /></label>
       <label>负责人<select v-model="filters.assignee_id" class="entry-input">
@@ -200,7 +202,7 @@ function formatted(value: string) {
         <tbody><tr v-for="item in data.rows" :key="item.id">
           <td data-label="选择"><input v-if="item.can_edit && !item.cancelled" type="checkbox" :checked="!!selected[item.id]"
             :aria-label="'选择 ' + item.code + ' ' + item.indicator_name" @change="tick(item, ($event.target as HTMLInputElement).checked)" /><span v-else>—</span></td>
-          <td data-label="物理瓶"><div><strong>{{ item.code }}</strong><small>{{ item.category || '类别待确认' }} · {{ item.sample_status }}{{ item.blind ? ' · 盲样' : '' }}</small></div></td>
+          <td data-label="物理瓶"><div><strong>{{ bottleLabel(item) }}</strong><small>{{ item.category || '类别待确认' }} · {{ item.sample_status }}{{ item.blind ? ' · 盲样' : '' }} · {{ item.bottle_name || '未指定组合' }}</small></div></td>
           <td v-if="!projectId" data-label="项目"><RouterLink class="text-link" :to="'/projects/' + item.project_id">{{ item.project_name }}</RouterLink></td>
           <td data-label="检测指标">{{ item.indicator_name }}</td>
           <td data-label="方法版本"><RouterLink v-if="item.method_id && item.method_snapshot" class="text-link"

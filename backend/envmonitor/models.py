@@ -3,7 +3,7 @@ from enum import StrEnum
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
-    JSON, CheckConstraint, Column, DateTime, ForeignKey, ForeignKeyConstraint, Index, String, Table,
+    JSON, CheckConstraint, Column, Computed, DateTime, ForeignKey, ForeignKeyConstraint, Index, String, Table,
     UniqueConstraint, text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY
@@ -71,6 +71,8 @@ class Project(Base):
                         "(period_type = '季度' AND period_quarter IS NOT NULL AND period_quarter BETWEEN 1 AND 4 AND period_month IS NULL) OR "
                         "(period_type IN ('', '其他') AND period_month IS NULL AND period_quarter IS NULL)", name="ck_project_period"),
         CheckConstraint("expected_bottles >= 0", name="ck_project_expected_bottles"),
+        CheckConstraint("(revoked_at IS NOT NULL) = (revoked_by IS NOT NULL) AND "
+                        "(revoked_at IS NOT NULL) = (revoke_reason <> '')", name="ck_project_revoke_facts"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -93,6 +95,9 @@ class Project(Base):
     notified_on: Mapped[date | None]
     expected_bottles: Mapped[int | None]
     due_on: Mapped[date | None]
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_by: Mapped[UUID | None] = mapped_column(ForeignKey("app_users.id"))
+    revoke_reason: Mapped[str] = mapped_column(String(500), server_default="")
 
     series: Mapped["MonitoringSeries | None"] = relationship()
 
@@ -100,7 +105,7 @@ class Project(Base):
 class ProjectChange(Base):
     __tablename__ = "project_changes"
     __table_args__ = (
-        CheckConstraint("action IN ('create', 'edit', 'status')", name="ck_project_change_action"),
+        CheckConstraint("action IN ('create', 'edit', 'status', 'revoke')", name="ck_project_change_action"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -256,12 +261,20 @@ class Sample(Base):
         CheckConstraint("original_code ~ '[^[:space:]]'", name="ck_sample_original_code"),
         CheckConstraint("(status = '已取消') = (cancel_reason <> '')", name="ck_sample_cancel_reason"),
         Index("ix_samples_project_code", "project_id", "original_code"),
+        UniqueConstraint("project_id", "normalized_code", "bottle_no", name="uq_sample_bottle_no"),
+        CheckConstraint("bottle_no > 0", name="ck_sample_bottle_no"),
+        CheckConstraint("(reviewed_at IS NULL) = (reviewed_by IS NULL)", name="ck_sample_review_actor"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id"))
     receipt_id: Mapped[UUID] = mapped_column(index=True)
     original_code: Mapped[str] = mapped_column(String(160), index=True)
+    normalized_code: Mapped[str] = mapped_column(String(160), Computed(
+        "translate(original_code, 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')", persisted=True), index=True)
+    bottle_no: Mapped[int]
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reviewed_by: Mapped[UUID | None] = mapped_column(ForeignKey("app_users.id"))
     category: Mapped[str] = mapped_column(String(16))
     site_id: Mapped[UUID | None] = mapped_column(ForeignKey("monitoring_sites.id"), index=True)
     site_snapshot: Mapped[dict | None] = mapped_column(JSON)
@@ -323,3 +336,13 @@ class PersonalTaskScope(Base):
     user_id: Mapped[UUID] = mapped_column(ForeignKey("app_users.id"), primary_key=True)
     confirmed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     needs_review: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
+
+
+class TaskPlanSubmission(Base):
+    __tablename__ = "task_plan_submissions"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id"))
+    actor_id: Mapped[UUID] = mapped_column(ForeignKey("app_users.id"))
+    digest: Mapped[str] = mapped_column(String(64))
+    result: Mapped[dict] = mapped_column(JSON)

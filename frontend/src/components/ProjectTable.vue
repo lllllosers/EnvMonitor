@@ -21,7 +21,7 @@ defineProps<{ rows: Project[]; emptyText: string }>()
     </el-table-column>
     <el-table-column label="状态" width="115">
       <template #default="{ row }">
-        <span class="status-pill" :class="statusStyles[row.status as ProjectStatus]">{{ row.status }}</span>
+        <span class="status-pill" :class="statusStyles[(row.revoked_at ? '已归档' : row.status) as ProjectStatus]">{{ row.revoked_at ? '已撤销' : row.status }}</span>
       </template>
     </el-table-column>
     <el-table-column label="建立日期" width="130">

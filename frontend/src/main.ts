@@ -9,6 +9,7 @@ import { router } from './router'
 import './style.css'
 import './reference.css'
 import './tasks.css'
+import './workflow.css'
 
 const app = createApp(App)
 const components = {
