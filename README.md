@@ -108,7 +108,7 @@ npm.cmd --prefix frontend run build -- --outDir ../runtime/ui05-verify/dist
 
 ## 迁移与恢复
 
-M1-C 稳定体验服务使用 `20261205_03`。待审迁移为 M1-D 的 `20261205_04` 和 UI-05 的 `20261205_05`，开发库升级等待独立复审及负责人放行。本机状态见[项目状态](docs/PROJECT.md#m1-当前工作)。获准迁移后，先停止 EnvMonitor Web 服务及控制台，再核对目标和备份位置。备份应保存在 Git 工作区外，以下备份命令会提示输入专用数据库密码。
+M1-D1 本机体验使用 `20261205_05`。部署与验收状态见[项目状态](docs/PROJECT.md#m1-当前工作)。以后获准迁移时，先停止 EnvMonitor Web 服务及控制台，再核对目标和备份位置。备份应保存在 Git 工作区外，以下备份命令会提示输入专用数据库密码。
 
 ```powershell
 $envMonitorBackupFile = Read-Host '输入工作区外的备份文件完整路径'
