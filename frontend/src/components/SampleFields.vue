@@ -4,7 +4,7 @@ import { recordLabel } from '../reference'
 import type { SampleDraft, SampleOptions } from '../samples'
 
 const row = defineModel<SampleDraft>({ required: true })
-const props = defineProps<{ options: SampleOptions; disabled?: boolean; defaults?: boolean }>()
+const props = defineProps<{ options: SampleOptions; disabled?: boolean; defaults?: boolean; hideReview?: boolean }>()
 const selectionWarning = computed(() => {
   const bottle = props.options.bottles.find((item) => item.id === row.value.bottle_id)
   const ids = bottle?.indicator_ids
@@ -66,7 +66,7 @@ function useFavorites() {
     <div v-if="!defaults" class="sample-checks">
       <label><input v-model="row.auto_match" type="checkbox" /> 自动关联可靠点位</label>
       <label><input v-model="row.blind" type="checkbox" @change="row.blind && (row.site_id = null)" /> 盲样，不关联点位</label>
-      <label><input v-model="row.reviewed" type="checkbox" /> 已人工核对本瓶资料</label>
+      <label v-if="!hideReview"><input v-model="row.reviewed" type="checkbox" /> 已人工核对本瓶资料</label>
     </div>
   </fieldset>
 </template>

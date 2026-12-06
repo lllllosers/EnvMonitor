@@ -228,6 +228,14 @@ def ready_for_review(category: str, site_id: UUID | None, blind: bool, code: str
     return bool(category and (site_id is not None or blind) and not EXPONENT.fullmatch(code.strip()))
 
 
+def review_facts(values: dict) -> dict:
+    facts = {key: values[key] for key in ("original_code", "category", "site_id", "blind", "sampled_on",
+                                           "bottle_id", "bottle_name", "indicator_snapshot")}
+    if site := values["site_snapshot"]:
+        facts["site"] = {key: site.get(key) for key in ("name", "display_code", "region", "water_body", "location")}
+    return facts
+
+
 def bottle_numbers(db: Session, project_id: UUID, codes: set[str]) -> Counter:
     return Counter(dict(db.execute(select(Sample.normalized_code, func.max(Sample.bottle_no)).where(
         Sample.project_id == project_id, Sample.normalized_code.in_(codes)).group_by(Sample.normalized_code)).tuples().all()))
@@ -482,6 +490,9 @@ def preview(project_id: UUID, data: BatchPreview, db: DbSession, actor: ProjectU
                            "bottle_name": values["bottle_name"],
                            "indicator_names": [item["name"] for item in values["indicator_snapshot"]],
                            "review_ready": ready_for_review(values["category"], values["site_id"], row.blind, row.original_code),
+                           "review_key": sha256(json.dumps(jsonable_encoder({
+                               **review_facts(values), "bottle_members": members,
+                           }), sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
                            "preview_token": preview_token(project, actor, row, values, members, duplicate),
                            "duplicates": duplicate, "error": ""})
         except HTTPException as exc:
@@ -651,7 +662,10 @@ def edit_sample(sample_id: UUID, data: SampleEdit, db: DbSession, actor: Project
         key = normalize_code(values["original_code"])
         values["bottle_no"] = bottle_numbers(db, project.id, {key})[key] + 1
         old["bottle_no"] = sample.bottle_no
-    if any(old[key] != values[key] for key in ("original_code", "category", "site_id", "blind", "sampled_on", "received_at", "bottle_id")) or data.reviewed:
+    receipt = db.get(SampleReceipt, sample.receipt_id)
+    changed_review_facts = (review_facts(old) != review_facts(values)
+                            or (sample.received_at or receipt.received_at) != (data.received_at or receipt.received_at))
+    if changed_review_facts or data.reviewed:
         reviewed = data.reviewed and ready_for_review(values["category"], values["site_id"], values["blind"], values["original_code"])
         old.update(reviewed_at=sample.reviewed_at, reviewed_by=sample.reviewed_by)
         values.update(reviewed_at=now() if reviewed else None, reviewed_by=actor.id if reviewed else None)
@@ -665,7 +679,6 @@ def edit_sample(sample_id: UUID, data: SampleEdit, db: DbSession, actor: Project
         if old.get("reviewed_at") != values.get("reviewed_at") or changed_category or changed_site:
             invalidate_scopes(db, project.id)
     db.commit()
-    receipt = db.get(SampleReceipt, sample.receipt_id)
     return view_sample(sample, receipt, project.name, db.get(User, receipt.recorded_by).username)
 
 

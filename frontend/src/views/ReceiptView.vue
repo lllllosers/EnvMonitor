@@ -8,8 +8,12 @@ import { checklistStates, emptySample, getSampleOptions, normalizeBottle, sample
   toLocalTime, type SampleDraft, type SampleOptions, type SamplePreview } from '../samples'
 import SampleFields from '../components/SampleFields.vue'
 
-type Overrides = Partial<Omit<SampleDraft, 'original_code'>>
-interface BottleGroup { id: number; code: string; count: number; changes: Overrides }
+type Overrides = Partial<Omit<SampleDraft, 'original_code' | 'reviewed'>>
+type Common = { sampled_on: string | null; received_at: string; bottle_id: string | null; indicator_ids: string[] }
+type CommonField = keyof Common
+interface BottleGroup { id: number; code: string; count: number; changes: Overrides; reviewKey?: string }
+const commonLabels = { sampled_on: '采样日期', received_at: '接收时间', bottle_id: '分瓶组合', indicator_ids: '拟检指标' }
+const commonFields = Object.keys(commonLabels) as CommonField[]
 const route = useRoute()
 const router = useRouter()
 const projectId = String(route.params.id)
@@ -21,8 +25,9 @@ const step = ref(1)
 const day = ref<string | null>(null)
 const defaults = ref(emptySample())
 const meta = ref({ received_at: toLocalTime(new Date().toISOString()), receiver_id: '', sender: '', checklist_status: '未收到', notes: '' })
-const applied = ref({ sampled_on: null as string | null, received_at: meta.value.received_at, bottle_id: null as string | null, indicator_ids: [] as string[] })
+const applied = ref<Common>({ sampled_on: null, received_at: meta.value.received_at, bottle_id: null, indicator_ids: [] })
 const scope = ref<'inherit' | 'all' | 'selected'>('inherit')
+const fieldsToApply = ref<CommonField[]>([])
 const groups = ref<BottleGroup[]>([])
 let nextId = 0
 const selection = ref<number[]>([])
@@ -43,6 +48,7 @@ const busy = ref(false)
 const previewing = ref(false)
 const previews = ref<SamplePreview[]>([])
 const error = ref('')
+const reviewNotice = ref('')
 const previewError = ref('')
 const duplicateConfirmed = ref(false)
 const retryPreview = ref(0)
@@ -62,13 +68,39 @@ const indexed = computed(() => {
   })
 })
 const visible = computed(() => indexed.value.filter(({ group, preview }) =>
-  !exceptions.value || !validCount(group.count) || (preview && (!preview.review_ready || preview.error))))
+  !exceptions.value || !validCount(group.count) || !group.reviewKey || !!preview?.error))
 const pageRows = computed(() => visible.value.slice((page.value - 1) * 20, page.value * 20))
 const duplicates = computed(() => previews.value.filter(row => row.duplicates.length).length)
 const invalid = computed(() => previews.value.filter(row => row.error).length)
 const matched = computed(() => previews.value.filter(row => row.actual_site_code && !row.error).length)
 const previewReady = computed(() => valid.value && !previewing.value && previews.value.length === total.value &&
   previews.value.every(row => row.preview_token && !row.error))
+const nextCommon = computed<Common>(() => ({ sampled_on: day.value || null, received_at: meta.value.received_at,
+  bottle_id: defaults.value.bottle_id, indicator_ids: [...defaults.value.indicator_ids] }))
+const commonPlan = computed(() => {
+  const selectedIds = new Set(selection.value)
+  const counts: Record<CommonField, number> = { sampled_on: 0, received_at: 0, bottle_id: 0, indicator_ids: 0 }
+  const rows = groups.value.map(group => {
+    const changes = { ...group.changes }
+    let affected = false
+    for (const field of commonFields) {
+      const before = commonValue(group.changes, applied.value, field)
+      if (fieldsToApply.value.includes(field)) {
+        if (scope.value === 'all' || (scope.value === 'selected' && selectedIds.has(group.id))) {
+          delete changes[field]
+        } else if (scope.value === 'selected' && !sameField(field, before, commonValue(changes, nextCommon.value, field))) {
+          setCommonField(changes, field, applied.value)
+        }
+      }
+      if (!sameField(field, before, commonValue(changes, nextCommon.value, field))) {
+        counts[field] += Number(group.count) || 0
+        affected = true
+      }
+    }
+    return { group, changes, affected }
+  })
+  return { rows, counts }
+})
 
 onMounted(async () => {
   try {
@@ -97,7 +129,31 @@ function validCount(value: number | string) {
 }
 function materialize(group: BottleGroup): SampleDraft {
   return { ...emptySample(), sampled_on: applied.value.sampled_on, bottle_id: applied.value.bottle_id,
-    ...group.changes, indicator_ids: [...(group.changes.indicator_ids ?? applied.value.indicator_ids)], original_code: group.code }
+    ...group.changes, indicator_ids: [...(group.changes.indicator_ids ?? applied.value.indicator_ids)],
+    original_code: group.code, reviewed: !!group.reviewKey }
+}
+function commonValue(changes: Overrides, common: Common, field: CommonField) {
+  if (field === 'received_at') return changes.received_at || common.received_at
+  return changes[field] === undefined ? common[field] : changes[field]
+}
+function setCommonField<K extends CommonField>(changes: Overrides, field: K, common: Common) {
+  changes[field] = common[field]
+}
+function sameField(field: string, before: unknown, after: unknown) {
+  if (field === 'indicator_ids') return JSON.stringify([...(before as string[])].sort()) === JSON.stringify([...(after as string[])].sort())
+  if (field === 'received_at' && before && after) return new Date(String(before)).valueOf() === new Date(String(after)).valueOf()
+  if (field === 'sampled_on') return (before || null) === (after || null)
+  return before === after
+}
+function reviewChanged(before: SampleDraft, after: SampleDraft) {
+  if (!sameField('received_at', before.received_at || applied.value.received_at, after.received_at || applied.value.received_at)) return true
+  const keys = ['original_code', 'category', 'site_id', 'blind', 'sampled_on', 'bottle_id', 'indicator_ids'] as const
+  return keys.some(key => !sameField(key, before[key], after[key]))
+}
+function clearReview(group: BottleGroup) {
+  if (!group.reviewKey) return
+  delete group.reviewKey
+  reviewNotice.value = '关键资料或识别结果已变化，受影响的瓶需重新核对。'
 }
 function expanded() {
   return groups.value.flatMap(group => {
@@ -118,7 +174,12 @@ watch([groups, step, retryPreview], (_, _old, onCleanup) => {
     try {
       const result = await sampleRequest<SamplePreview[]>(endpoint + '/preview', 'POST', { samples: expanded() },
         AbortSignal.any([controller.signal, AbortSignal.timeout(60000)]))
-      if (!controller.signal.aborted) previews.value = result
+      if (!controller.signal.aborted) {
+        previews.value = result
+        for (const { group, preview } of indexed.value) {
+          if (group.reviewKey && (!preview?.review_ready || group.reviewKey !== preview.review_key)) clearReview(group)
+        }
+      }
     } catch (cause) {
       if (!controller.signal.aborted) previewError.value = message(cause)
     } finally {
@@ -134,20 +195,19 @@ function applyCommon() {
     error.value = '请填写有效的本批实际接收时间。'
     return
   }
-  error.value = ''
-  const old = applied.value
-  const next = { sampled_on: day.value || null, received_at: meta.value.received_at,
-    bottle_id: defaults.value.bottle_id, indicator_ids: [...defaults.value.indicator_ids] }
-  for (const group of groups.value) {
-    const change = <K extends keyof typeof next>(key: K) => {
-      if (JSON.stringify(old[key]) === JSON.stringify(next[key])) return
-      const included = scope.value === 'all' || (scope.value === 'selected' && selection.value.includes(group.id))
-      if (included) delete group.changes[key]
-      else if (scope.value === 'selected' && !(key in group.changes)) group.changes[key] = old[key]
-    }
-    change('sampled_on'); change('received_at'); change('bottle_id'); change('indicator_ids')
+  if (fieldsToApply.value.length && scope.value === 'selected' && !selection.value.length) {
+    error.value = '请先在样品清单中选择要应用公共值的记录。'
+    return
   }
-  applied.value = next
+  error.value = ''
+  reviewNotice.value = ''
+  for (const { group, changes, affected } of commonPlan.value.rows) {
+    group.changes = changes
+    if (affected) clearReview(group)
+  }
+  applied.value = nextCommon.value
+  fieldsToApply.value = []
+  scope.value = 'inherit'
   step.value = 2
 }
 function addQuick() {
@@ -155,7 +215,7 @@ function addQuick() {
     error.value = '请输入编号和有效瓶数，整批最多 1000 瓶。'
     return
   }
-  const same = groups.value.find(group => group.code === code.value && !Object.keys(group.changes).length)
+  const same = groups.value.find(group => group.code === code.value && !group.reviewKey && !Object.keys(group.changes).length)
   if (same) same.count = Number(same.count) + Number(count.value)
   else groups.value.push({ id: ++nextId, code: code.value, count: Number(count.value), changes: {} })
   code.value = ''
@@ -190,7 +250,7 @@ function adjust(group: BottleGroup, split = false) {
     const quantity = Number(group.count)
     const index = groups.value.findIndex(item => item.id === group.id)
     group.count = quantity - 1
-    group = { id: ++nextId, code: group.code, count: 1, changes: { ...group.changes } }
+    group = { ...group, id: ++nextId, count: 1, changes: { ...group.changes } }
     groups.value.splice(index + 1, 0, group)
   }
   edit.value = group
@@ -202,14 +262,20 @@ function saveEdit() {
   const target = edit.value
   if (!target || !editDraft.value.original_code.trim() || !validCount(editCount.value) ||
       total.value - Number(target.count) + Number(editCount.value) > 1000) return
-  const { original_code, ...edited } = editDraft.value
-  const { original_code: _previous, ...before } = materialize(target)
+  const previous = materialize(target)
+  const { original_code, reviewed: _reviewed, ...edited } = editDraft.value
   const changes = Object.fromEntries(Object.entries(edited).filter(([key, value]) =>
-    JSON.stringify(value) !== JSON.stringify(before[key as keyof Overrides]))) as Overrides
+    !sameField(key, value, previous[key as keyof Overrides]))) as Overrides
+  if (reviewChanged(previous, editDraft.value) || target.count !== Number(editCount.value)) clearReview(target)
   target.code = original_code
   target.count = Number(editCount.value)
   Object.assign(target.changes, changes)
   editOpen.value = false
+}
+function editQuantity(group: BottleGroup, event: Event) {
+  const count = (event.target as HTMLInputElement).valueAsNumber
+  if (count !== group.count) clearReview(group)
+  group.count = count
 }
 function remove(group: BottleGroup) {
   groups.value = groups.value.filter(item => item.id !== group.id)
@@ -217,6 +283,20 @@ function remove(group: BottleGroup) {
 }
 function applyPatch() {
   const targets = chosen.value.length ? chosen.value : groups.value
+  if (patchField.value === 'reviewed') {
+    const current = new Map(indexed.value.map(({ group, preview }) => [group.id, preview]))
+    if (!patch.value.reviewed || previewing.value || targets.some(group => {
+      const preview = current.get(group.id)
+      return !preview?.review_ready || !preview.review_key
+    })) {
+      error.value = '请核对当前识别结果，并只选择资料可核对的记录。'
+      return
+    }
+    for (const group of targets) group.reviewKey = current.get(group.id)?.review_key
+    error.value = reviewNotice.value = ''
+    patch.value.reviewed = false
+    return
+  }
   const key = patchField.value as keyof Overrides
   if (key === 'site_id' && patch.value.site_id) {
     const site = options.value?.sites.find(item => item.id === patch.value.site_id)
@@ -237,8 +317,10 @@ function applyPatch() {
     return
   }
   for (const group of targets) {
+    const previous = materialize(group)
     Object.assign(group.changes, { [key]: patch.value[key] })
     if (key === 'site_id') group.changes.auto_match = false
+    if (reviewChanged(previous, materialize(group))) clearReview(group)
   }
   error.value = ''
 }
@@ -293,10 +375,23 @@ function previewLabel(state?: SamplePreview) {
           <el-option v-for="item in options.indicators.filter(x => x.active)" :key="item.id" :label="item.name" :value="item.id" />
         </el-select></label>
       </div>
-      <label v-if="groups.length">应用修改后的公共信息<select v-model="scope" class="entry-input">
-        <option value="inherit">仅更新未单独指定的记录</option><option value="all">应用于全部记录</option>
-        <option value="selected" :disabled="!chosen.length">应用于所选记录（{{ chosenCount }} 瓶）</option>
-      </select></label>
+      <fieldset v-if="groups.length" class="workflow-panel receipt-inset">
+        <legend>将指定公共值应用到清单</legend>
+        <p>只调整公共默认值时，继承该字段的记录随之更新。需要主动覆盖例外时，请勾选对应字段并选择范围。</p>
+        <div class="reference-actions">
+          <label v-for="field in commonFields" :key="field" class="task-check">
+            <input v-model="fieldsToApply" type="checkbox" :value="field" /> {{ commonLabels[field] }}
+          </label>
+        </div>
+        <label>所勾字段的应用范围<select v-model="scope" aria-label="所勾字段的应用范围" class="entry-input" :disabled="!fieldsToApply.length">
+          <option value="inherit">仅未单独指定记录</option><option value="all">全部记录（{{ total }} 瓶）</option>
+          <option value="selected" :disabled="!chosen.length">所选记录（{{ chosenCount }} 瓶）</option>
+        </select></label>
+        <p role="status">
+          实际值将变化：
+          {{ commonFields.filter(field => commonPlan.counts[field]).map(field => commonLabels[field] + ' ' + commonPlan.counts[field] + ' 瓶').join(' · ') || '0 瓶' }}
+        </p>
+      </fieldset>
     </template>
     <template v-else-if="step === 2">
       <form class="receipt-entry-row" @submit.prevent="addQuick">
@@ -356,8 +451,9 @@ function previewLabel(state?: SamplePreview) {
         <tbody><tr v-for="{ group, preview } in pageRows" :key="group.id">
           <td v-if="step === 2" data-label="选择"><input v-model="selection" :value="group.id" type="checkbox" :aria-label="'选择 ' + normalizeBottle(group.code)" /></td>
           <td data-label="瓶身编号"><strong>{{ normalizeBottle(group.code) }}</strong></td>
-          <td data-label="瓶数"><input v-if="step === 2" v-model.number="group.count" aria-label="记录瓶数" class="entry-input entry-count" type="number" min="1" max="1000" /><span v-else>{{ group.count }}</span></td>
-          <td data-label="识别"><div>{{ previewLabel(preview) || '等待识别' }}<small v-if="preview?.duplicates.length">{{ preview.duplicates.join(' · ') }}</small></div></td>
+          <td data-label="瓶数"><input v-if="step === 2" :value="Number.isNaN(group.count) ? '' : group.count" aria-label="记录瓶数" class="entry-input entry-count" type="number" min="1" max="1000" @input="editQuantity(group, $event)" /><span v-else>{{ group.count }}</span></td>
+          <td data-label="识别"><div>{{ previewLabel(preview) || '等待识别' }}<small>{{ group.reviewKey ? '资料已核对' : '资料待核对' }}</small>
+            <small v-if="preview?.duplicates.length">{{ preview.duplicates.join(' · ') }}</small></div></td>
           <td data-label="时间"><div>{{ 'sampled_on' in group.changes ? group.changes.sampled_on || '采样留空' : '使用本批采样日期' }}
             <small>{{ group.changes.received_at ? group.changes.received_at.replace('T', ' ') : '使用本批接收时间' }}</small></div></td>
           <td data-label="组合 / 拟检"><div>{{ preview?.bottle_name || '暂未指定组合' }}<small>{{ preview?.indicator_names?.join('、') || '暂未安排指标' }}</small></div></td>
@@ -370,6 +466,7 @@ function previewLabel(state?: SamplePreview) {
       <p v-if="step === 2 && groups.length && !valid" class="reference-error">每行瓶数须为正整数，累计不得超过 1000 瓶。</p>
     </div>
     <p v-if="previewError" class="reference-error" role="alert">{{ previewError }} <el-button text @click="retryPreview++">重试识别</el-button></p>
+    <p v-if="reviewNotice" role="status">{{ reviewNotice }}</p>
     <p v-if="error" class="reference-error" role="alert">{{ error }}</p>
     <footer class="receipt-actions reference-actions">
       <el-button v-if="step > 1" :disabled="busy || !!frozen" @click="step--; error = ''">上一步</el-button>
@@ -382,7 +479,7 @@ function previewLabel(state?: SamplePreview) {
   <p v-else role="status">正在加载接收资料…</p>
   <el-dialog v-if="options" v-model="editOpen" title="调整瓶组" class="reference-dialog" :close-on-click-modal="false" destroy-on-close>
     <label>本组瓶数<input v-model.number="editCount" class="entry-input" type="number" min="1" max="1000" /></label>
-    <SampleFields v-model="editDraft" :options="options" />
+    <SampleFields v-model="editDraft" :options="options" hide-review />
     <template #footer><el-button type="primary" :disabled="!validCount(editCount) || !editDraft.original_code.trim()" @click="saveEdit">保存瓶组调整</el-button></template>
   </el-dialog>
 </template>

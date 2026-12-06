@@ -23,6 +23,7 @@ export interface SamplePreview {
   bottle_name?: string
   indicator_names?: string[]
   review_ready?: boolean
+  review_key?: string
   preview_token?: string
   year_month?: string
   marker?: string

@@ -130,6 +130,68 @@ def task_preview_payload(client, path, entries):
             "preview_tokens": [row.get("preview_token", "") for row in plan]}
 
 
+def test_r07_sample_review_follows_actual_facts_and_task_readiness(m1d):
+    (admin_id, client), _, _ = m1d
+    indicator, second, method, _ = task_catalog_entries(client)
+    project = task_call(client, "POST", "/projects", {"name": "虚拟核对状态项目"}, 201)["id"]
+    original = {"original_code": "000032", "category": "地表水", "blind": True, "indicator_ids": [indicator],
+                "sampled_on": "2026-12-03"}
+    sample, = receive_task_bottles(client, project, {**original, "reviewed": True})
+    path = f"/samples/{sample['id']}"
+    before = task_call(client, "GET", path)
+    assert before["review_status"] == "已核对"
+    update = {**original, "reason": "虚拟样品纠错"}
+    note = task_call(client, "PUT", path, {**update, "notes": "虚拟补记", "received_at": before["received_at"]})
+    assert note["reviewed_at"] == before["reviewed_at"]
+    update = {**update, "indicator_ids": [indicator, second]}
+    changed = task_call(client, "PUT", path, update)
+    assert changed["review_status"] == "待核对" and changed["reviewed_by"] is None
+    history = task_call(client, "GET", path)["history"]
+    assert history[0]["changes"]["reviewed_at"] == {"from": before["reviewed_at"], "to": None}
+    assert history[0]["changes"]["reviewed_by"] == {"from": admin_id, "to": None}
+    task_call(client, "PUT", path, {**update, "indicator_ids": [second, indicator], "reviewed": True})
+    confirmed = task_call(client, "GET", path)
+    assert confirmed["review_status"] == "已核对"
+    reordered = task_call(client, "PUT", path, update)
+    assert reordered["reviewed_at"] == confirmed["reviewed_at"]
+    task_call(client, "POST", f"/tasks/projects/{project}/generate", {"entries": [
+        {"sample_id": sample["id"], "indicator_id": indicator, "source": "planned", "method_id": method,
+         "assignee_id": admin_id}
+    ]})
+    assert task_call(client, "GET", "/tasks?status=待实验")["total"] == 1
+    changed = task_call(client, "PUT", path, {**update, "sampled_on": "2026-12-04",
+                                            "received_at": "2026-12-04T09:00:00+08:00"})
+    assert changed["review_status"] == "待核对" and changed["sampled_on"] == "2026-12-04"
+    assert changed["received_at_override"] is not None
+    assert task_call(client, "GET", "/tasks?status=待实验")["total"] == 0
+    assert task_call(client, "GET", "/tasks?status=待核对")["total"] == 1
+    task_call(client, "POST", f"/samples/projects/{project}/review", {"sample_ids": [sample["id"]]})
+    assert task_call(client, "GET", "/tasks?status=待实验")["total"] == 1
+
+
+def test_r07_draft_review_key_tracks_recognition_and_ignores_notes(m1d):
+    (_, client), _, _ = m1d
+    project = task_call(client, "POST", "/projects", {"name": "虚拟草稿核对项目"}, 201)["id"]
+    site = {"name": "虚拟点位", "category": "地表水", "code": "01"}
+    site_id = task_call(client, "POST", "/reference/sites", site, 201)["id"]
+    path = f"/samples/projects/{project}"
+    row = {"original_code": "202612db01"}
+
+    def preview(sample):
+        return task_call(client, "POST", path + "/preview", {"samples": [sample]})[0]
+
+    before = preview(row)
+    checked = preview({**row, "reviewed": True, "notes": "虚拟备注"})
+    assert before["review_key"] == checked["review_key"] and before["preview_token"] != checked["preview_token"]
+    task_call(client, "PUT", f"/reference/sites/{site_id}", {**site, "name": "虚拟修订点位"})
+    after = preview(row)
+    assert before["actual_site_id"] == after["actual_site_id"] and before["review_key"] != after["review_key"]
+    task_call(client, "POST", path + "/receipts", {
+        "request_id": str(uuid4()), "samples": [{**row, "reviewed": True, "notes": "虚拟备注"}],
+        "preview_tokens": [checked["preview_token"]],
+    }, 409)
+
+
 def test_ui05_project_revocation_and_batch_review(m1d):
     (_, admin), (_, lab), (_, other) = m1d
     indicator, _, _, _ = task_catalog_entries(admin)
